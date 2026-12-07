@@ -1,4 +1,36 @@
+
 # 实现目标
 
-基于nds_interface.h中的NDS命名空间中的相关接口，实现一个NDSKvClient类，实现kv_client.h中定义的KvClient接口
+实现一个NDSKvClient类，实现kv_client.h中定义的KvClient接口
+NDSKvClient基于libndskv来实现，即基于nds_interface.h中NDS命名空间中的相关接口来实现
+
+# NDSKvClient实现设计
+
+## 依赖集成方式
+
+libndskv以一个动态库libndskv.so的方式提供，接口定义在nds_interface.h文件中
+NDSKvClient类在构建时，通过动态链接的方式来集成
+
+## Init接口
+
+libndskv的init/initMulti接口需要传递待注册的内存地址信息(地址和长度)，以及配置文件路径
+而NDSKvClient的生命周期是先调用Init接口进行初始化，然后调用RegisterRegions接口注册内存地址，最后调用其他接口来读写数据等
+因此，在Init接口中并不能立即调用libndskv的init/initMulti接口，而是只能保存必要的初始化参数；等到上层应用调用RegisterRegions接口时，才去调用libndskv的init/initMulti接口
+
+### KvClientConfig实现
+
+KvClientConfig的LoadFromFile方法基于一个配置文件来初始化一个KvClientConfig实例
+
+配置文件是key=value形式的，内容如下：
+view.config_path=/path/to/nds_config.conf
+client.contiguous_block_affinity.block_count=1
+
+LoadFromFile方法解析配置文件，将key/value信息保存到attrs成员中
+注意，client.contiguous_block_affinity.block_count键在保存到attrs中时，命名为contiguous_block_affinity.block_count
+
+### Init处理逻辑
+
+Init接口仅保存KvClientConfig实例中attrs的两个配置参数
+view.config_path表示调用initMulti时的配置文件路径
+contiguous_block_affinity.block_count表示待注册的内存段数量；RegisterRegions接口在接收相应数量的内存段后，调用initMulti接口
 
