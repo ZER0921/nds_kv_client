@@ -65,12 +65,13 @@ NDSKvClient的QueryAsync/LoadAsync/StoreAsync/DeleteAsync接口都是异步的
 Check接口查询异步任务完成状态
 Wait接口阻塞等待异步任务完成，并获取任务结果
 
-libndskv的isExists/get/batchGet/put/batchPut接口都是同步的
-如何通过同步接口来实现异步任务机制，由你来设计实现
+libndskv的isExists/get/batchGet/batchGetSegs/put/batchPut/batchPutSegs接口都是同步的
+如何基于同步接口来实现异步任务机制，由你自行来设计实现
 
 ### nsid参数
 
-libndskv的isExists/get/batchGet/put/batchPut接口都需要传递nsid参数
+libndskv的isExists/get/batchGet/batchGetSegs/put/batchPut/batchPutSegs接口都需要传递nsid参数
+对于batch接口，虽然nsids参数是一个列表，但其中的所有成员都是相等的，对应同一个nsid
 
 对于NDSKvClient的QueryAsync/LoadAsync/StoreAsync/DeleteAsync接口，options参数中的kvns字段经过哈希计算后可以获得nsid
 
@@ -85,7 +86,7 @@ uint32_t nsid = XXH32(kvns.c_str(), kvns.size(), HASH_SEED_VALUE);
 
 ### blockId参数
 
-libndskv的isExists/get/batchGet/put/batchPut接口都需要传递blockIdLow和blockIdHigh参数
+libndskv的isExists/get/batchGet/batchGetSegs/put/batchPut/batchPutSegs接口都需要传递blockIdLow和blockIdHigh参数
 
 对于NDSKvClient的QueryAsync/DeleteAsync接口，keys参数(CacheKey类型)可以转换为blockId参数
 对于NDSKvClient的LoadAsync/StoreAsync接口，entries参数(KVBuffer类型)中的key字段(CacheKey类型)可以转换为blockId参数
@@ -98,32 +99,40 @@ libndskv的isExists/get/batchGet/put/batchPut接口都需要传递blockIdLow和b
 ### QueryAsync接口
 
 QueryAsync接口通过调用libndskv的isExists接口来实现
-blockId和nsid参数，按照上述描述获取
+blockId和nsid参数，按照前述方式获取
 
 libndskv的isExists接口返回按照前缀匹配存在的block数量
 例如，假定block1,block2,block4存在，block3不存在，则isExists({block1,block2,block3,block4})的返回值为2，即从第一个不存在的block开始全部判定为不存在
 
 QueryAsync接口的返回结果通过Wait接口的TaskResult& result参数返回
 - status字段表示整个查询操作的执行结果
-- entryStatus表示每个key的查询结果，key存在则设置为StatusCode::ENTRY_KEY_EXIST，key不存在则设置为StatusCode::ENTRY_KEY_NOT_EXIST
+- entryStatus表示每个key的查询结果，key存在为StatusCode::ENTRY_KEY_EXIST，key不存在为StatusCode::ENTRY_KEY_NOT_EXIST
 - queryResult表示更详细的查询结果：exists列表表示每个key是否存在，存在为1，不存在为0；prefixHitKeys表示前缀匹配存在的key数量；valueSizes固定为空列表
 
 ### LoadAsync接口
 
-LoadAsync接口通过调用libndskv的batchGet接口来实现
+LoadAsync接口通过调用libndskv的batchGet/batchGetSegs接口来实现
 
 调用参数的处理逻辑如下
-- 使用参数KVBuffer.buffer.region中的addr和size，作为调用batchGet接口的blockAddr和length参数
-- 使用参数KVBuffer.offset，作为调用batchGet接口的offset参数
-- blockId和nsid参数，按照上述描述获取
+- blockId和nsid参数，按照前述方式获取
+- 遍历entries参数(每个entry是KVBuffer类型的参数)，按照key字段对所有的entry进行聚类
+- 如果一个key只对应一个entry，则该block只对应一段数据段
+  使用entry中的buffer.region中的addr和size字段作为blockAddr和length参数，使用entry中的offset字段作为offset参数
+- 如果一个key对应多个entry，则该block对应多段数据段
+  首先对该key对应的所有entry按照offset进行升序排列，如果第一个entry的offset不为0，或所有entry数据段不连续，则返回错误
+  然后使用所有entry中的buffer.region中的addr和size字段作为segAddr和segLength参数
+- 如果所有的key都只对应一个entry，则调用libndskv的batchGet接口；每个key对应所有vector参数中的一个成员
+- 如果至少有一个key对应多个entry，则调用libndskv的batchGetSegs接口；参数的组装方式参考batchGetSegs函数的注释
+- 注意，无论是调用batchGet还是batchGetSegs接口，都不要改变key/block的排列顺序，使用输入参数中的原有顺序
 
 返回结果通过Wait接口的TaskResult& result参数返回
-- status字段表示整个加载操作的执行结果，全部成功为StatusCode::OK，部分失败为StatusCode::PARTIAL_FAILED
-- entryStatus表示每个key的加载结果，成功为StatusCode::OK，失败为StatusCode::IO_ERROR
+- status字段表示整个加载操作的执行结果，所有entry全部成功为StatusCode::OK，部分失败为StatusCode::PARTIAL_FAILED
+- entryStatus表示每个entry的加载结果，成功为StatusCode::OK，失败为StatusCode::IO_ERROR
+  注意，如果一个key包含多个entry，那么每个entry在entryStatus中都会对应一个成员
 
 ### StoreAsync接口
 
-StoreAsync接口通过调用libndskv的batchPut接口来实现
+StoreAsync接口通过调用libndskv的batchPut/batchPutSegs接口来实现
 
 调用参数和返回结果的处理逻辑，与LoadAsync接口中的处理逻辑类似
 
@@ -139,7 +148,7 @@ libndskv中没有提供delete接口
 
 ## 不优雅实现
 
-受限于libndskv的现有接口实现，NDSKvClient中存在一些不太优雅的实现
+受限于libndskv的现有接口实现，NDSKvClient中存在一些不太优雅的实现，但不影响功能实现
 - libndskv的init/initMulti接口需要传递配置文件路径，因此NDSKvClient的KvClientConfig配置文件中还有一个nds_config.conf配置文件路径
   并且，同目录下还要有一个nds_wrapper.conf配置文件
 - libndskv没有单独的registerMemory接口，只能在初始化时传递待注册的内存段信息
