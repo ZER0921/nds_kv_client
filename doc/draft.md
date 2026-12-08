@@ -11,13 +11,15 @@ NDSKvClient基于libndskv来实现，相关接口定义在nds_interface.h的NDS�
 libndskv以一个动态库libndskv.so的方式提供，接口定义在nds_interface.h文件中
 NDSKvClient类在构建时，通过动态链接的方式来集成
 
-## Init接口
+## 初始化和销毁接口
+
+### Init接口
 
 libndskv的init/initMulti接口需要传递待注册的内存段信息(地址和长度)，以及配置文件路径
 而NDSKvClient在生命周期中是先调用Init接口进行初始化，然后调用RegisterRegions接口注册内存地址，最后调用其他接口来读写数据等
 因此，在Init接口中并不能立即调用libndskv的init/initMulti接口，而是只能保存必要的初始化参数；等到上层应用调用RegisterRegions接口时，才去调用libndskv的init/initMulti接口
 
-### KvClientConfig实现
+#### KvClientConfig实现
 
 KvClientConfig的LoadFromFile方法基于一个配置文件来初始化一个KvClientConfig实例
 
@@ -28,27 +30,38 @@ client.contiguous_block_affinity.block_count=1
 LoadFromFile方法解析配置文件，将key/value信息保存到KvClientConfig实例的attrs成员中
 注意，client.contiguous_block_affinity.block_count键在保存到attrs中时，重命名为contiguous_block_affinity.block_count
 
-### Init处理逻辑
+#### Init处理逻辑
 
 Init接口仅保存KvClientConfig实例中attrs的两个配置参数
-view.config_path表示调用initMulti时的配置文件路径
-contiguous_block_affinity.block_count表示待注册的内存段数量；RegisterRegions接口在接收相应数量的内存段后，调用initMulti接口
+- view.config_path表示调用initMulti时的配置文件路径
+- contiguous_block_affinity.block_count表示待注册的内存段数量；RegisterRegions接口在接收相应数量的内存段后，调用initMulti接口
 
 
-## Shutdown接口
+### Shutdown接口
 
-libndskv没有shutdown相关接口，因此NDSKvClient的Shutdown接口为空实现
+libndskv没有shutdown相关接口，因此NDSKvClient的Shutdown接口为空实现，直接返回成功OK
 
 
-## RegisterRegions接口
+### RegisterRegions接口
 
 处理逻辑如下：
-从regions参数中获取待注册的内存段信息(地址addr和长度size)，并保存
-当内存段数量超过Init接口中指定的block_count时，调用libndskv的initMulti接口(传递的内存段数量可以超过block_count)；并在调用成功后设置registeredRegions参数，其中region即为注册的内存段，handle是一个从1开始递增的整数，而tokenId使用默认值0即可
-当内存段数量没有达到Init接口中指定的block_count时，RegisterRegions接口立即返回，等待后续调用
+- 从regions参数中获取待注册的内存段信息(地址addr和长度size)，并保存
+- 当内存段数量超过Init接口中指定的block_count时，调用libndskv的initMulti接口(传递的内存段数量可以超过block_count)；并在调用成功后设置registeredRegions参数，其中region即为注册的内存段，handle是一个从1开始递增的整数，而tokenId使用默认值0即可
+- 当内存段数量没有达到Init接口中指定的block_count时，RegisterRegions接口立即返回，等待后续调用
 
-## UnregisterRegions接口
+### UnregisterRegions接口
 
-libndskv没有unregister相关接口，因此NDSKvClient的UnregisterRegions接口为空实现
+libndskv没有unregister相关接口，因此NDSKvClient的UnregisterRegions接口为空实现，直接返回成功OK
 
+## 数据访问接口
+
+### 异步机制
+
+Query/Load/Store/Delete接口都是异步的
+如果异步任务提交成功，则返回值为成功OK，并设置出参taskId
+
+Check接口查询异步任务完成状态
+Wait接口阻塞等待异步任务完成，并获取任务结果
+
+具体的异步任务实现机制，由你来设计实现
 
