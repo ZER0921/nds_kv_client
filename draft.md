@@ -11,7 +11,7 @@ NDSKvClient基于libndskv来实现，相关接口定义在nds_interface.h的NDS�
 ## 依赖集成方式
 
 libndskv以一个动态库libndskv.so的方式提供，接口定义在nds_interface.h文件中
-NDSKvClient类在构建时，通过动态链接的方式来集成
+NDSKvClient在构建时，通过动态链接的方式来集成libndskv
 
 
 ## 初始化和销毁接口
@@ -19,7 +19,7 @@ NDSKvClient类在构建时，通过动态链接的方式来集成
 ### Init接口
 
 libndskv的init/initMulti接口需要传递待注册的内存段信息(地址和长度)，以及配置文件路径
-而NDSKvClient在生命周期中是先调用Init接口进行初始化，然后调用RegisterRegions接口注册内存地址，最后调用其他接口来读写数据等
+而NDSKvClient在生命周期中是先调用Init接口进行初始化，然后调用RegisterRegions接口注册内存地址，最后再调用其他接口来读写数据
 因此，在Init接口中并不能立即调用libndskv的init/initMulti接口，而是只能保存必要的初始化参数；等到上层应用调用RegisterRegions接口时，才去调用libndskv的init/initMulti接口
 
 #### KvClientConfig实现
@@ -140,9 +140,10 @@ libndskv中没有提供delete接口
 ## 不优雅实现
 
 受限于libndskv的现有接口实现，NDSKvClient中存在一些不太优雅的实现
-- libndskv的init/initMulti接口需要传递配置文件路径，因此NDSKvClient的KvClientConfig配置文件中还有一个配置文件路径
+- libndskv的init/initMulti接口需要传递配置文件路径，因此NDSKvClient的KvClientConfig配置文件中还有一个nds_config.conf配置文件路径
+  并且，同目录下还要有一个nds_wrapper.conf配置文件
 - libndskv没有单独的registerMemory接口，只能在初始化时传递待注册的内存段信息
-  因此NDSKvClient的KvClientConfig配置文件中要事先指定有待注册内存段的数量，并在RegisterRegions接口中调用libndskv的initMulti接口
+  因此NDSKvClient的KvClientConfig配置文件中要事先指定待注册内存段的数量，并在RegisterRegions接口中调用libndskv的initMulti接口
 - libndskv的isExists接口没有返回block的valueSize，因此NDSKvClient的QueryAsync接口返回的queryResult.valueSizes固定为空
 - libndskv没有shutdown/unregister/delete相关接口，因此NDSKvClient的Shutdown/UnregisterRegions/DeleteAsync接口是空实现
 - libndskv的相关接口使用nsid参数，而NDSKvClient的相关接口使用kvns参数，导致NDSKvClient硬编码了kvns到nsid的转换算法
