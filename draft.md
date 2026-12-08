@@ -4,12 +4,15 @@
 实现一个NDSKvClient类，实现kv_client.h中定义的KvClient接口
 NDSKvClient基于libndskv来实现，相关接口定义在nds_interface.h的NDS命名空间中
 
+
 # NDSKvClient实现设计
+
 
 ## 依赖集成方式
 
 libndskv以一个动态库libndskv.so的方式提供，接口定义在nds_interface.h文件中
 NDSKvClient类在构建时，通过动态链接的方式来集成
+
 
 ## 初始化和销毁接口
 
@@ -36,11 +39,9 @@ Init接口仅保存KvClientConfig实例中attrs的两个配置参数
 - view.config_path表示调用initMulti时的配置文件路径
 - contiguous_block_affinity.block_count表示待注册的内存段数量；RegisterRegions接口在接收相应数量的内存段后，调用initMulti接口
 
-
 ### Shutdown接口
 
 libndskv没有shutdown相关接口，因此NDSKvClient的Shutdown接口为空实现，直接返回成功OK
-
 
 ### RegisterRegions接口
 
@@ -52,6 +53,7 @@ libndskv没有shutdown相关接口，因此NDSKvClient的Shutdown接口为空实
 ### UnregisterRegions接口
 
 libndskv没有unregister相关接口，因此NDSKvClient的UnregisterRegions接口为空实现，直接返回成功OK
+
 
 ## 数据访问接口
 
@@ -95,12 +97,53 @@ libndskv的isExists/get/batchGet/put/batchPut接口都需要传递blockIdLow和b
 
 ### QueryAsync接口
 
+QueryAsync接口通过调用libndskv的isExists接口来实现
+blockId和nsid参数，按照上述描述获取
+
 libndskv的isExists接口返回按照前缀匹配存在的block数量
 例如，假定block1,block2,block4存在，block3不存在，则isExists({block1,block2,block3,block4})的返回值为2，即从第一个不存在的block开始全部判定为不存在
 
 QueryAsync接口的返回结果通过Wait接口的TaskResult& result参数返回
-status字段表示整个查询操作的执行结果
-entryStatus表示每个key的查询结果，key存在则设置为StatusCode::ENTRY_KEY_EXIST，key不存在则设置为StatusCode::ENTRY_KEY_NOT_EXIST
-queryResult表示更详细的查询结果：exists列表表示每个key是否存在，1为存在，0为不存在；prefixHitKeys表示前缀匹配存在的key数量；valueSizes固定为空列表
+- status字段表示整个查询操作的执行结果
+- entryStatus表示每个key的查询结果，key存在则设置为StatusCode::ENTRY_KEY_EXIST，key不存在则设置为StatusCode::ENTRY_KEY_NOT_EXIST
+- queryResult表示更详细的查询结果：exists列表表示每个key是否存在，存在为1，不存在为0；prefixHitKeys表示前缀匹配存在的key数量；valueSizes固定为空列表
 
+### LoadAsync接口
+
+LoadAsync接口通过调用libndskv的batchGet接口来实现
+
+调用参数的处理逻辑如下
+- 使用参数KVBuffer.buffer.region中的addr和size，作为调用batchGet接口的blockAddr和length参数
+- 使用参数KVBuffer.offset，作为调用batchGet接口的offset参数
+- blockId和nsid参数，按照上述描述获取
+
+返回结果通过Wait接口的TaskResult& result参数返回
+- status字段表示整个加载操作的执行结果，全部成功为StatusCode::OK，部分失败为StatusCode::PARTIAL_FAILED
+- entryStatus表示每个key的加载结果，成功为StatusCode::OK，失败为StatusCode::IO_ERROR
+
+### StoreAsync接口
+
+StoreAsync接口通过调用libndskv的batchPut接口来实现
+
+调用参数和返回结果的处理逻辑，与LoadAsync接口中的处理逻辑类似
+
+### DeleteAsync接口
+
+libndskv中没有提供delete接口
+因此，DeleteAsync接口提交一个固定返回成功的异步操作，然后返回成功
+
+返回结果通过Wait接口的TaskResult& result参数返回
+- status字段表示整个删除操作的执行结果，固定为StatusCode::OK
+- entryStatus表示每个key的删除结果，固定为StatusCode::OK
+
+
+## 不优雅实现
+
+受限于libndskv的现有接口实现，NDSKvClient中存在一些不太优雅的实现
+- libndskv的init/initMulti接口需要传递配置文件路径，因此NDSKvClient的KvClientConfig配置文件中还有一个配置文件路径
+- libndskv没有单独的registerMemory接口，只能在初始化时传递待注册的内存段信息
+  因此NDSKvClient的KvClientConfig配置文件中要事先指定有待注册内存段的数量，并在RegisterRegions接口中调用libndskv的initMulti接口
+- libndskv的isExists接口没有返回block的valueSize，因此NDSKvClient的QueryAsync接口返回的queryResult.valueSizes固定为空
+- libndskv没有shutdown/unregister/delete相关接口，因此NDSKvClient的Shutdown/UnregisterRegions/DeleteAsync接口是空实现
+- libndskv的相关接口使用nsid参数，而NDSKvClient的相关接口使用kvns参数，导致NDSKvClient硬编码了kvns到nsid的转换算法
 
