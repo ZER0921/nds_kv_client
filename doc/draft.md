@@ -57,11 +57,31 @@ libndskv没有unregister相关接口，因此NDSKvClient的UnregisterRegions接�
 
 ### 异步机制
 
-Query/Load/Store/Delete接口都是异步的
-如果异步任务提交成功，则返回值为成功OK，并设置出参taskId
+Query/Load/Store/Delete接口都是异步的；如果异步任务提交成功，则返回值为成功OK，并设置出参taskId
 
 Check接口查询异步任务完成状态
 Wait接口阻塞等待异步任务完成，并获取任务结果
 
 具体的异步任务实现机制，由你来设计实现
+
+### nsid
+
+libndskv的isExists/get/batchGet/put/batchPut接口都需要传递nsid参数
+
+对于NDSKvClient的QueryAsync/LoadAsync/StoreAsync/DeleteAsync接口，options参数中的kvns字段经过哈希计算后可以获得nsid
+
+哈希计算通过xxhash库来实现，代码位于xxhash.h头文件中，在构建时需要设置-DXXH_INLINE_ALL
+
+具体计算过程如下
+
+```cpp
+#define HASH_SEED_VALUE (5381)
+uint32_t nsid = XXH32(kvns.c_str(), kvns.size(), HASH_SEED_VALUE);
+```
+
+### QueryAsync接口
+
+
+
+
 
