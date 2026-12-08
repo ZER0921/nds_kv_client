@@ -64,7 +64,7 @@ Wait接口阻塞等待异步任务完成，并获取任务结果
 
 具体的异步任务实现机制，由你来设计实现
 
-### nsid
+### nsid参数
 
 libndskv的isExists/get/batchGet/put/batchPut接口都需要传递nsid参数
 
@@ -78,6 +78,18 @@ libndskv的isExists/get/batchGet/put/batchPut接口都需要传递nsid参数
 #define HASH_SEED_VALUE (5381)
 uint32_t nsid = XXH32(kvns.c_str(), kvns.size(), HASH_SEED_VALUE);
 ```
+
+### blockId参数
+
+libndskv的isExists/get/batchGet/put/batchPut接口都需要传递blockIdLow和blockIdHigh参数
+
+对于NDSKvClient的QueryAsync/DeleteAsync接口，keys参数(CacheKey类型)可以转换为blockId参数
+对于NDSKvClient的LoadAsync/StoreAsync接口，entries参数(KVBuffer类型)中的key字段(CacheKey类型)可以转换为blockId参数
+
+具体转换过程如下
+- key参数(CacheKey类型)必须持有BinaryKey类型，否则返回失败
+- BinaryKey类型是一个8字节的byte数组，可以转换为uint64_t类型blockIdLow参数；至于使用大端还是小端字节序，你看下哪个更合适
+- blockIdHigh参数固定为0
 
 ### QueryAsync接口
 
