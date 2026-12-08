@@ -95,7 +95,12 @@ libndskv的isExists/get/batchGet/put/batchPut接口都需要传递blockIdLow和b
 
 ### QueryAsync接口
 
+libndskv的isExists接口返回按照前缀匹配存在的block数量
+例如，假定block1,block2,block4存在，block3不存在，则isExists({block1,block2,block3,block4})的返回值为2，即从第一个不存在的block开始全部判定为不存在
 
-
+QueryAsync接口的返回结果通过Wait接口的TaskResult& result参数返回
+status字段表示整个查询操作的执行结果
+entryStatus表示每个key的查询结果，key存在则设置为StatusCode::ENTRY_KEY_EXIST，key不存在则设置为StatusCode::ENTRY_KEY_NOT_EXIST
+queryResult表示更详细的查询结果：exists列表表示每个key是否存在，1为存在，0为不存在；prefixHitKeys表示前缀匹配存在的key数量；valueSizes固定为空列表
 
 
