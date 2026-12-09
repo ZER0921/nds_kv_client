@@ -8,16 +8,19 @@
 include/              # 仅公共 API，参与 install
   kv_client.h          KvClient 抽象接口与 CreateKvClient() 声明
   kv_types.h           配置、状态码、内存/任务等公共类型
-  nds_interface.h      libndskv 的 C/C++ 接口声明（NDS::* / c_*）
 src/                  # 内部实现，不 install
   kv_client_config.cc  KvClientConfig::LoadFromFile 实现
   kv_namespace_hash.h/.cc  kvns -> nsid 散列（XXH32, seed 5381）
-third_party/          # 第三方单头库，仅库自身可见
-  xxhash/xxhash.h      xxHash v0.8.3
+third_party/          # 第三方依赖（vendor 副本 / 单头库），仅库自身可见
+  ndskv/nds_interface.h    libndskv 的 C/C++ 接口声明（NDS::* / c_*）
+  xxhash/xxhash.h          xxHash v0.8.3
 tests/
   kv_client_config_test.cc  KvClientConfig 单元测试
   kv_namespace_hash_test.cc kvns -> nsid 散列单元测试
 ```
+
+`include/` 只包含对外 API 契约，`third_party/` 下的第三方依赖不会被安装，也不进入下游的
+include 路径（避免与下游自带的同名头冲突）。
 
 ## 环境要求
 
@@ -50,6 +53,12 @@ cmake --build build -j
 ```bash
 cmake -S . -B build -DNDS_KV_LIB=/path/to/libndskv.so
 cmake --build build -j
+```
+
+如果要用部署环境自带的 `nds_interface.h`（而不是仓库内的 vendor 副本）：
+
+```bash
+cmake -S . -B build -DNDS_KV_INCLUDE_DIR=/opt/nds/include -DNDS_KV_LIB=/opt/nds/lib/libndskv.so
 ```
 
 使用的关键编译选项（已在 `CMakeLists.txt` 中设置）：
@@ -101,4 +110,6 @@ cmake --install build --prefix /usr/local
 | `BUILD_UNIT_TESTS` | `ON` | 是否构建 `tests/` 下的 GoogleTest 用例 |
 | `WARNINGS_AS_ERRORS` | `OFF` | 是否把编译告警当作错误（`-Werror`） |
 | `NDS_KV_LIB` | 空 | libndskv 动态库路径；为空时不链接，库可独立编译 |
+| `NDS_KV_INCLUDE_DIR` | `third_party/ndskv` | `nds_interface.h` 所在目录；指向部署 SDK 即可用配套头文件编译 |
 | `CMAKE_BUILD_TYPE` | `RelWithDebInfo` | 未指定时的默认构建类型 |
+

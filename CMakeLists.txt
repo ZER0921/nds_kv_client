@@ -14,8 +14,17 @@ option(BUILD_UNIT_TESTS "Build nds_kv_client unit tests." ON)
 option(WARNINGS_AS_ERRORS "Treat compiler warnings as errors." OFF)
 
 # Path to libndskv.so. It is not needed until NDSKvClient starts calling the NDS::* API
-# declared in include/nds_interface.h; leave empty to build the library standalone.
+# declared in third_party/ndskv/nds_interface.h; leave empty to build the library standalone.
 set(NDS_KV_LIB "" CACHE FILEPATH "Path to libndskv.so used by NDSKvClient")
+
+# Directory holding nds_interface.h. Defaults to the vendored copy that is kept byte-identical
+# to the libndskv wrapper project; point it at the deployment SDK to compile against the header
+# that ships with libndskv.so.
+set(NDS_KV_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ndskv"
+    CACHE PATH "Directory containing nds_interface.h")
+if(NOT EXISTS ${NDS_KV_INCLUDE_DIR}/nds_interface.h)
+    message(FATAL_ERROR "nds_interface.h not found in NDS_KV_INCLUDE_DIR: ${NDS_KV_INCLUDE_DIR}")
+endif()
 
 set(NDS_KV_CLIENT_PUBLIC_FLAGS "")
 set(NDS_KV_CLIENT_PRIVATE_FLAGS -Wall -Wextra)
@@ -33,8 +42,9 @@ target_include_directories(nds_kv_client
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE
-        # Third-party implementation detail: not installed, not visible to consumers.
+        # Third-party implementation details: not installed, not visible to consumers.
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xxhash
+        ${NDS_KV_INCLUDE_DIR}
 )
 
 # xxHash is consumed as a single-header library in inline mode (see draft.md). The macro stays
