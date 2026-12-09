@@ -5,14 +5,15 @@
 ## 目录结构
 
 ```
-include/
+include/              # 仅公共 API，参与 install
   kv_client.h          KvClient 抽象接口与 CreateKvClient() 声明
   kv_types.h           配置、状态码、内存/任务等公共类型
   nds_interface.h      libndskv 的 C/C++ 接口声明（NDS::* / c_*）
-  xxhash.h             xxHash v0.8.3 单头文件库（kvns -> nsid 散列）
-src/
+src/                  # 内部实现，不 install
   kv_client_config.cc  KvClientConfig::LoadFromFile 实现
   kv_namespace_hash.h/.cc  kvns -> nsid 散列（XXH32, seed 5381）
+third_party/          # 第三方单头库，仅库自身可见
+  xxhash/xxhash.h      xxHash v0.8.3
 tests/
   kv_client_config_test.cc  KvClientConfig 单元测试
   kv_namespace_hash_test.cc kvns -> nsid 散列单元测试
@@ -54,7 +55,7 @@ cmake --build build -j
 使用的关键编译选项（已在 `CMakeLists.txt` 中设置）：
 
 - `-std=c++17`
-- `-DXXH_INLINE_ALL`：以 PUBLIC 方式传播，任何包含 `include/xxhash.h` 并使用 `XXH32` 的翻译单元都自动获得内联实现，无需重复定义
+- `-DXXH_INLINE_ALL`：以 PRIVATE 方式作用于库自身（`src/kv_namespace_hash.cc` 内另有 `#ifndef` 兜底），不会泄漏给下游使用者；`third_party/xxhash/` 仅库的私有 include 路径
 - `-Wall -Wextra`；加 `-DWARNINGS_AS_ERRORS=ON` 可升级为 `-Werror`
 
 ## 构建并运行单元测试
@@ -91,7 +92,7 @@ cd build && ctest --output-on-failure
 cmake --install build --prefix /usr/local
 ```
 
-安装内容：`lib/libnds_kv_client.so`、`include/` 下的公共头文件。
+安装内容：`lib/libnds_kv_client.so`、`include/` 下的公共头文件（不含 `third_party/`，xxHash 属于内部实现细节）。
 
 ## CMake 选项
 

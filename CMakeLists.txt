@@ -32,11 +32,14 @@ add_library(nds_kv_client SHARED ${NDS_KV_CLIENT_SOURCES})
 target_include_directories(nds_kv_client
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE
+        # Third-party implementation detail: not installed, not visible to consumers.
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xxhash
 )
 
-# include/xxhash.h is a public single-header library: every translation unit that hashes a
-# namespace (see draft.md) must compile it in inline mode.
-target_compile_definitions(nds_kv_client PUBLIC XXH_INLINE_ALL)
+# xxHash is consumed as a single-header library in inline mode (see draft.md). The macro stays
+# PRIVATE so it cannot leak into consumers that ship their own xxhash.h.
+target_compile_definitions(nds_kv_client PRIVATE XXH_INLINE_ALL)
 
 target_compile_options(nds_kv_client
     PRIVATE ${NDS_KV_CLIENT_PRIVATE_FLAGS}
