@@ -12,8 +12,10 @@ include/
   xxhash.h             xxHash v0.8.3 单头文件库（kvns -> nsid 散列）
 src/
   kv_client_config.cc  KvClientConfig::LoadFromFile 实现
+  kv_namespace_hash.h/.cc  kvns -> nsid 散列（XXH32, seed 5381）
 tests/
   kv_client_config_test.cc  KvClientConfig 单元测试
+  kv_namespace_hash_test.cc kvns -> nsid 散列单元测试
 ```
 
 ## 环境要求
