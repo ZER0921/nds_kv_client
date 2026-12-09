@@ -1,9 +1,15 @@
 find_package(GTest REQUIRED)
 include(GoogleTest)
 
-file(GLOB NDS_KV_CLIENT_TEST_SOURCES CONFIGURE_DEPENDS
-    ${CMAKE_CURRENT_SOURCE_DIR}/*.cc
+set(NDS_KV_CLIENT_TEST_SOURCES
+    kv_client_config_test.cc
+    kv_namespace_hash_test.cc
 )
+
+# The in-memory libndskv backend is only available with NDS_KV_BACKEND=memory.
+if(NDS_KV_BACKEND STREQUAL "memory")
+    list(APPEND NDS_KV_CLIENT_TEST_SOURCES nds_memory_test.cc)
+endif()
 
 add_executable(nds_kv_client_test ${NDS_KV_CLIENT_TEST_SOURCES})
 
@@ -13,6 +19,7 @@ target_include_directories(nds_kv_client_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR
 target_link_libraries(nds_kv_client_test
     PRIVATE
         nds_kv_client
+        nds_kv
         GTest::gtest
         GTest::gtest_main
 )
