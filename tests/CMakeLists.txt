@@ -19,7 +19,7 @@ target_include_directories(nds_kv_client_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR
 target_link_libraries(nds_kv_client_test
     PRIVATE
         nds_kv_client
-        nds_kv
+        nds_kv_backend
         GTest::gtest
         GTest::gtest_main
 )
