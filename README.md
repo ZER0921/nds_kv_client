@@ -112,4 +112,3 @@ cmake --install build --prefix /usr/local
 | `NDS_KV_LIB` | 空 | libndskv 动态库路径；为空时不链接，库可独立编译 |
 | `NDS_KV_INCLUDE_DIR` | `third_party/ndskv` | `nds_interface.h` 所在目录；指向部署 SDK 即可用配套头文件编译 |
 | `CMAKE_BUILD_TYPE` | `RelWithDebInfo` | 未指定时的默认构建类型 |
-
