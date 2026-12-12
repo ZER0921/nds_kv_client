@@ -8,7 +8,10 @@ set(NDS_KV_CLIENT_TEST_SOURCES
 
 # The in-memory libndskv backend is only available with NDS_KV_BACKEND=memory.
 if(NDS_KV_BACKEND STREQUAL "memory")
-    list(APPEND NDS_KV_CLIENT_TEST_SOURCES nds_memory_test.cc)
+    list(APPEND NDS_KV_CLIENT_TEST_SOURCES
+        nds_memory_test.cc
+        nds_kv_client_test.cc
+    )
 endif()
 
 add_executable(nds_kv_client_test ${NDS_KV_CLIENT_TEST_SOURCES})

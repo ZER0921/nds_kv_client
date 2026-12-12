@@ -1,21 +1,20 @@
 # 实现进度 / 交接说明
 
-> 用途：NDSKvClient 开工前的上下文快照。新会话先读本文件 + `draft.md`（设计）+ `README.md`（构建/测试）。
+> 用途：NDSKvClient 的上下文快照。新会话先读本文件 + `draft.md`（设计）+ `README.md`（构建/测试/语义）。
 
 ## 一句话状态
 
-库骨架、构建脚本、内存版 libndskv、26 个单元测试已就绪并提交；**`NDSKvClient` 与
-`kv::CreateKvClient()` 尚未实现**（当前 `include/kv_client.h` 中唯一没有定义的符号）。
+库骨架、构建脚本、内存版 libndskv、`NDSKvClient` + `kv::CreateKvClient()` 均已实现并提交，
+`include/kv_client.h` 中所有符号都有定义；**69 个单元测试全绿**（client 43 + memory 18 +
+config 4 + hash 4），另通过 TSan / ASan+UBSan+LSan 全量验证。
 
 ## 仓库与构建
 
-- 路径：`~/dev/nds_kv_client`，分支 `main`，工作区干净
-- 最近提交：`564890b update README.md` ← `eaa7f44 rename nds_kv interface target to nds_kv_backend`
-  ← `244b19d add in-memory libndskv backend with unit tests` ← `113ccf0 ...`
-- 工具链现状：cmake 3.31、g++ 14.2、系统 GoogleTest 1.15；**本机没有 `libndskv.so`**
+- 路径：`~/dev/nds_kv_client`，分支 `main`
+- 工具链：cmake 3.31、g++ 14.2、系统 GoogleTest 1.15；**本机没有 `libndskv.so`**
 
 ```bash
-# 构建 + 测试（默认内存版后端，26 个用例）
+# 构建 + 测试（默认内存版后端）
 cmake -S . -B build -DWARNINGS_AS_ERRORS=ON && cmake --build build -j
 cd build && ctest --output-on-failure
 
@@ -33,100 +32,91 @@ CMake 目标：`nds_kv_client`（SHARED，SDK 本体）、`nds_kv_memory`（SHAR
 
 ### 1. `KvClientConfig::LoadFromFile`（`src/kv_client_config.cc`）
 
-从上游 `kv_semantics/src/client/utils/config_utils.cc` 整体搬迁，**单文件自包含**：上游依赖的
-`parser_common.*`、`status_utils.h`、`logger.h` 全部内联为匿名命名空间助手，本文件只依赖
-`kv_types.h` + 标准库。
-
-- 与上游行为逐字节等价（10 组定向用例 + 300 组 fuzz 差分验证过）
-- 支持全部键族：`client.*`、`view.config_path`、`waitTimeoutMs`、`inference.engine`、
-  `client.namespace_value_sizes`、`transport.*`（含 `transport.asuIds`）、`asuInfo.<id>`、
-  以及 camelCase / snake_case 别名
-- attrs 归一：`client.hashTable.*` / `client.*` → 无前缀键，如
-  `client.contiguous_block_affinity.block_count` → `attrs["contiguous_block_affinity.block_count"]`
-- 每次调用先 `config = KvClientConfig{}`（重置）
-- ⚠️ 保留了上游行为：数值字段非法时 `std::stoull` **抛异常**（如 `transport.asuIds=abc`、
-  `asuInfo.abc=...`），不是返回错误 Status
+从上游 `kv_semantics/src/client/utils/config_utils.cc` 整体搬迁，单文件自包含，与上游行为
+逐字节等价（10 组定向用例 + 300 组 fuzz 差分验证过）。支持 `client.*`、`view.config_path`、
+`waitTimeoutMs`、`inference.engine`、`client.namespace_value_sizes`、`transport.*`、
+`asuInfo.<id>` 及 camelCase/snake_case 别名；attrs 归一去掉 `client.` 前缀。
+⚠️ 保留上游行为：数值字段非法时 `std::stoull` 抛异常，不是返回错误 Status。
 
 ### 2. `kvns -> nsid`（`src/kv_namespace_hash.h/.cc`）
 
-- `kv::KvNamespaceToNsid(const std::string&)` = `XXH32(kvns.data(), kvns.size(), 5381)`，
-  常量 `kNamespaceHashSeed = 5381`；内部头（不在 `include/`，不 install）
-- 已用真实环境两组 `(kvns, nsid)` 验证：`zero-vllm1`→3766547858、`zero-testtool`→3869419735
-- `.cc` 内 `#ifndef XXH_INLINE_ALL / #define` 兜底，CMake 另以 PRIVATE 方式定义
+`XXH32(kvns.data(), kvns.size(), 5381)`；内部头不 install。已用真实环境两组
+`(kvns, nsid)` 验证。
 
 ### 3. 内存版 libndskv（`third_party/ndskv/memory/`）
 
-只实现 `nds_interface.h` 的 **C++ 接口**（10 个 `NDS::*`），C 接口未实现（客户端用不到）。
+只实现 `nds_interface.h` 的 10 个 `NDS::*` C++ 接口，语义对齐真实 wrapper（key 为完整
+80-bit、按 nsid 分区、缓冲区必须在注册区间内、slot = `value_size`、短写、批量参数校验、
+多段按长度前缀和铺开、`isExists` 前缀命中）。刻意省略 key 打散、页对齐、REQ 打包、异步 task。
+测试钩子 `NDS::memory::Reset()/BlockCount()/ValueSize(nsid)`；`NDS_MEM_VERBOSE=1` 打印被拒调用。
 
-语义对齐真实 wrapper（细节见该目录 `README.md`）：
-- key = 完整 80-bit `(keyLow, keyHigh)`，按 `nsid` 分区
-- 缓冲区必须落在 `init/initMulti` 注册区间内，否则返回错误
-- 每个 block 是 `value_size` 字节 slot（默认 32 MiB，可由 `path_nds_config` 同目录的
-  `nds_wrapper.conf` 的 `value_size_kb` / `value_size_mb` / `value_size_kb_nsid<N>` 覆盖）
-- 短写合法，未写尾部读出为 0；读写均不得超出 slot（否则 -1）
-- batch：并行数组长度必须一致；重复 `(nsid, key)` 拒绝；返回失败 block 数，参数非法 -1
-- 多段：同一 block 各段从 slot offset 0 按长度前缀和铺开
-- `isExists` 返回从头连续命中的 block 数
-- 刻意差异：无 key 打散、无 4096 页对齐要求、无读写 batch/REQ 打包与异步 task、无读放大对齐
-- 测试钩子（生产代码不得依赖）：`NDS::memory::Reset()/BlockCount()/ValueSize(nsid)`
-- `NDS_MEM_VERBOSE=1` 时打印被拒调用与注册信息
+### 4. `NDSKvClient`（`src/nds_kv_client.h/.cc`）
 
-### 4. 单元测试（26 个，全绿）
+`NDSKvClient` 实现 `kv::KvClient` 全部虚函数，`kv::CreateKvClient()` 返回它。要点：
+
+- `Init`：只保存 `attrs["view.config_path"]` 与 `attrs["contiguous_block_affinity.block_count"]`
+  （缺失/空/非正整数 → `INVALID_ARGUMENT`），不调 libndskv
+- `RegisterRegions`：累积 region，数量 `>= block_count` 时调一次 `NDS::initMulti`，
+  handle 从 1 递增、`tokenId=0`；未达门限 → `OK` + 空列表；成功后再调用 →
+  `INVALID_ARGUMENT("regions already registered")`；`initMulti` 失败 → `INTERNAL_ERROR`
+  并丢弃已累积 region
+- 就绪状态：未 `Init` → `NOT_INITIALIZED`；`Init` 过但 `initMulti` 未成功 →
+  `BUFFER_NOT_REGISTERED`（`DeleteAsync` 不访问存储，只需 `Init`）
+- `QueryAsync` → `NDS::isExists`（`prefixHitKeys` = 返回值，`exists` 从首个 miss 起为 0，
+  `valueSizes` 恒空，`entryStatus` 用 `ENTRY_KEY_EXIST/ENTRY_KEY_NOT_EXIST`）
+- `LoadAsync`/`StoreAsync` → 按 key 聚簇（保持首次出现顺序）：全单段走 `batchGet/batchPut`
+  （`offset` 原样透传），存在多段则整批走 `batchGetSegs/batchPutSegs`，且每 block 的段必须
+  按 `offset` 升序、首段 0、连续，否则提交时 `INVALID_ARGUMENT`
+- **批量结果全有或全无**：libndskv 只返回失败 block 数、无法定位，故任何失败都让整个任务
+  `IO_ERROR` 且所有 entryStatus 为 `IO_ERROR`（不产生 `PARTIAL_FAILED`）；已写入代码注释与 README
+- `DeleteAsync` → 校验后提交立即成功的任务（libndskv 无删除接口）；`Shutdown` 只等待已提交
+  任务（并返回 `OK`），`UnregisterRegions` 空实现
+- 异步机制：提交时在调用线程做参数校验（失败同步返回、不分配 taskId），随后由**单 worker
+  线程**按序执行；`IoOptions::prerequisite` 四个接口都支持，在 worker 上 IO 前执行一次，
+  失败则任务以该 Status 结束、异常 → `INTERNAL_ERROR`
+- `Check` 不消费（已完成/未知 id 都返回 true）；`Wait` 必消费（超时也消费），
+  `timeoutMs==0` 用 `defaultWaitTimeoutMs`（为 0 时回退 100ms），未知 id → `TASK_NOT_FOUND`
+- **`BinaryKey` → `blockIdLow` 固定小端**（`key[0]` 为最低字节，用移位而非 memcpy，
+  与主机字节序无关），`blockIdHigh=0`，已有测试钉死
+
+### 5. 单元测试（69 个，全绿）
 
 | 文件 | 数量 | 覆盖 |
 | --- | --- | --- |
 | `tests/kv_client_config_test.cc` | 4 | draft 配置进 attrs、别名归一、加载重置、缺文件 NOT_FOUND |
 | `tests/kv_namespace_hash_test.cc` | 4 | seed、真实环境 kvns/nsid 对、参考值、稳定性 |
-| `tests/nds_memory_test.cc` | 18 | put/get、offset、缺失块、短写、MR 越界、超 value_size、isExists 前缀、nsid 隔离、批量/多段、参数校验、value_size 配置解析、Reset |
+| `tests/nds_memory_test.cc` | 18 | 内存版 libndskv 的 put/get、offset、短写、MR 越界、批量/多段、value_size 配置等 |
+| `tests/nds_kv_client_test.cc` | 43 | 生命周期/注册门限、就绪状态码、参数校验、Query 前缀语义与 nsid 隔离、单段与多段 Load/Store、失败全有或全无、小端 key 编码、Delete、Check/Wait/超时消费、prerequisite 成功/失败/异常、并发提交 |
 
-约定：测试 fixture 注册一块 pool（8×4096），用 `Slot(i)`/`Stage(i, bytes)` 取已注册指针；
-内存测试仅在 `NDS_KV_BACKEND=memory` 时参与构建；每个用例 `SetUp` 调 `NDS::memory::Reset()`。
+约定：client/memory 测试仅在 `NDS_KV_BACKEND=memory` 时参与构建；fixture 建临时目录写
+`nds_wrapper.conf`（`value_size=4096`）与 client 配置，注册一块 pool（16×4096）后用
+`Slot(i)`/`Stage(i, bytes)` 取已注册指针；每个用例 `SetUp` 调 `NDS::memory::Reset()`。
 
-### 5. 头文件可见性约定
+### 6. 头文件可见性约定
 
-- `include/` = 公共 API（`kv_client.h`、`kv_types.h`），参与 install，且不含任何第三方头
-- `third_party/` = `ndskv/nds_interface.h`（vendor，与 `~/dev/pynds_kv/vllm/NDS_include/`
-  逐字节一致）、`ndskv/memory/`、`xxhash/xxhash.h`；**均不 install**，仅库私有 include 路径
+- `include/` = 公共 API（`kv_client.h`、`kv_types.h`），参与 install，不含第三方头
+- `src/` = 内部实现（含内部头 `nds_kv_client.h`、`kv_namespace_hash.h`），不 install
+- `third_party/` = `ndskv/nds_interface.h`（vendor）、`ndskv/memory/`、`xxhash/xxhash.h`；
+  均不 install，仅库私有 include 路径
 
-## 未完成：下一步就是 NDSKvClient
+## 已修与遗留
 
-新增 `src/nds_kv_client.cc`（+ 如需内部头 `src/nds_kv_client.h`），实现
-`include/kv_client.h` 的全部虚函数与 `kv::CreateKvClient()`，按 `draft.md`：
-
-- `Init`：只保存 `attrs["view.config_path"]` 与 `attrs["contiguous_block_affinity.block_count"]`，
-  不立即调 `initMulti`
-- `RegisterRegions`：累积 addr/size，达到 `block_count`（可超过）时调 `NDS::initMulti`，
-  出参 handle 从 1 递增、`tokenId=0`；未达标则返回 OK 继续等待
-- `QueryAsync` → `NDS::isExists`；`LoadAsync` → `NDS::batchGet` 或 `batchGetSegs`
-  （按 key 聚簇：单段走 batchGet，多段要求 offset 从 0 起连续）；`StoreAsync` 同理走 put；
-  `DeleteAsync` 直接构造成功任务（libndskv 无删除接口）
-- `Shutdown` / `UnregisterRegions`：空实现返回 OK
-- 异步机制自定（建议：单 worker 线程 + task 表 + condition_variable，`Check` 不消费、
-  `Wait` 消费且超时也消费，`timeoutMs==0` 用默认超时）
-- `kvns` 用 `KvNamespaceToNsid` 转 nsid；`CacheKey` 必须持有 `BinaryKey` 才能转 blockId
-- **待决策**：`BinaryKey(8×byte)` → `uint64_t keyLow` 的字节序（draft.md 明确留给实现者决定；
-  内存后端不关心，但真机/跨机一致性上建议固定为小端并加测试钉死）
-
-## 写代码前必读的约束/坑
-
-1. **MR 约束（最容易踩）**：内存版与真实库都要求所有传给 `NDS::*` 的指针落在已注册区间。
-   draft 的 Load/Store 直接透传 `entry.buffer.region.addr`，所以 `RegisterRegions` 收集到的
-   region 必须全部注册；若实现里自建 staging buffer，也必须一并注册（或在 `block_count`
-   门限之外额外注册）。
-2. 内存版 `value_size` 默认 32 MiB：读写超界直接失败；短写尾部读 0。真机可能更小，
-   测试里需要小 value_size 时用 `nds_wrapper.conf`（已有测试示例）。
-3. `isExists` 是**前缀命中**语义：从第一个不存在的 key 起全部视为不存在。
-4. batch 系列参数非法返回 `-1`，部分失败返回失败条数（>0），全成功返回 0。
-5. 当前 `libnds_kv_client.so` 还没有任何 `NDS::*` 引用（`nm -D --undefined-only` 为空），
-   所以 `NEEDED` 里没有 `libnds_kv_memory.so`；实现 NDSKvClient 后才会真正链接后端。
-6. 真机语义参考（本机已有源码）：`~/dev/pynds_kv/vllm/NDS3.0/nds_wrapper.cpp`（wrapper 语义
-   1:1 参考）、`nds_c_adapter.cpp`（C API 映射，本次不需要）。
+- TSan 曾发现真实缺陷：worker 线程在成员初始化列表里启动，可能在 queue mutex 构造前就加锁
+  （UB）。已改为在构造函数体内启动，现 TSan 全量 0 告警。
+- `libnds_kv_client.so` 现在真正依赖后端：`nm -D --undefined-only` 有 6 个 `NDS::*`，
+  `NEEDED` 含 `libnds_kv_memory.so`（memory 后端）。
+- 未做（按 draft 语义）：`Shutdown` 不停止 worker（析构才 join）、无取消/限流
+  （`maxInflightTasks` 等配置被忽略）、`RegisteredMemory.tokenId` 恒 0、
+  `KVBuffer.mrKey` 不参与（libndskv 只按地址校验 MR）。
+- 未在真机验证：`NDS_KV_BACKEND=external` 只做过编译路径设计，本机无 `libndskv.so`。
+  真机语义参考：`~/dev/pynds_kv/vllm/NDS3.0/nds_wrapper.cpp`、`nds_c_adapter.cpp`。
 
 ## 已完成的设计决策（无需再讨论）
 
-- `include/` 只放公共 API；第三方头（xxhash、nds_interface）下沉 `third_party/`，不安装、
-  不进入下游 include 路径
-- 后端选择用 `NDS_KV_BACKEND` + INTERFACE 目标 `nds_kv_backend`（配置期二选一，非运行时多态）；
-  不加命名空间别名
+- `include/` 只放公共 API；第三方头下沉 `third_party/`，不安装、不进入下游 include 路径
+- 后端选择用 `NDS_KV_BACKEND` + INTERFACE 目标 `nds_kv_backend`（配置期二选一，非运行时多态）
 - `LoadFromFile` 不做异常包装，保持上游行为
-- `XXH_INLINE_ALL` 以 PRIVATE 提供，`include/xxhash.h` 不再对外暴露
+- `XXH_INLINE_ALL` 以 PRIVATE 提供
+- `BinaryKey -> blockIdLow` 小端；批量 IO 失败无 `PARTIAL_FAILED`；`Init` 后未注册返回
+  `BUFFER_NOT_REGISTERED`；空输入与空 `kvns` 返回 `INVALID_ARGUMENT`；注册成功后重复
+  `RegisterRegions` 返回 `INVALID_ARGUMENT`

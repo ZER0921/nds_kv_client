@@ -47,8 +47,8 @@ libndskv没有shutdown相关接口，因此NDSKvClient的Shutdown接口为空实
 
 处理逻辑如下：
 - 从regions参数中获取待注册的内存段信息(地址addr和长度size)，并保存
-- 当内存段数量超过Init接口中指定的block_count时，调用libndskv的initMulti接口(传递的内存段数量可以超过block_count)；并在调用成功后设置registeredRegions参数，其中region即为注册的内存段，handle是一个从1开始递增的整数，而tokenId使用默认值0即可
-- 当内存段数量没有达到Init接口中指定的block_count时，RegisterRegions接口立即返回，等待后续调用
+- 当内存段数量 >= Init接口中指定的block_count时，调用libndskv的initMulti接口(传递的内存段数量可以超过block_count)；并在调用成功后设置registeredRegions参数，其中region即为注册的内存段，handle是一个从1开始递增的整数，而tokenId使用默认值0即可
+- 当内存段数量 < Init接口中指定的block_count时，RegisterRegions接口立即返回，等待后续调用
 
 ### UnregisterRegions接口
 

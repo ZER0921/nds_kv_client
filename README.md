@@ -11,6 +11,7 @@ include/              # 仅公共 API，参与 install
 src/                  # 内部实现，不 install
   kv_client_config.cc  KvClientConfig::LoadFromFile 实现
   kv_namespace_hash.h/.cc  kvns -> nsid 散列（XXH32, seed 5381）
+  nds_kv_client.h/.cc  NDSKvClient（KvClient 的 libndskv 实现）与 CreateKvClient()
 third_party/          # 第三方依赖（vendor 副本 / 单头库），仅库自身可见
   ndskv/nds_interface.h    libndskv 的 C/C++ 接口声明（NDS::* / c_*）
   ndskv/memory/            内存版 libndskv（仅实现 NDS::*，用于本地测试），另有 README
@@ -19,6 +20,7 @@ tests/
   kv_client_config_test.cc  KvClientConfig 单元测试
   kv_namespace_hash_test.cc kvns -> nsid 散列单元测试
   nds_memory_test.cc        内存版 libndskv 单元测试（仅 NDS_KV_BACKEND=memory 时构建）
+  nds_kv_client_test.cc     NDSKvClient 单元测试（仅 NDS_KV_BACKEND=memory 时构建）
 ```
 
 `include/` 只包含对外 API 契约，`third_party/` 下的第三方依赖不会被安装，也不进入下游的
@@ -76,6 +78,81 @@ cmake -S . -B build -DNDS_KV_BACKEND=external \
 
 两者导出同名 `NDS::*` 符号，不能同时链接。内存版的行为说明、`value_size` 配置方式与
 测试辅助接口见 [`third_party/ndskv/memory/README.md`](third_party/ndskv/memory/README.md)。
+
+## NDSKvClient 语义
+
+`kv::CreateKvClient()` 返回 `NDSKvClient`（`NDSKvClient` 类在内部的
+`src/nds_kv_client.h` 中，不参与 install）。它实现了 `include/kv_client.h`，行为与
+`draft.md` 一致，以下是由 libndskv 接口能力决定、**调用方必须了解**的几点。
+
+### 配置项
+
+`KvClientConfig::attrs` 只用到两个键（其余配置字段被忽略，`defaultWaitTimeoutMs` 只用于
+`Wait(timeoutMs == 0)`）：
+
+| attrs 键 | 含义 |
+| --- | --- |
+| `view.config_path` | 传给 `NDS::initMulti` 的 `path_nds_config`（非空） |
+| `contiguous_block_affinity.block_count` | 等待注册的内存段数量（正整数） |
+
+缺键、空值或 `block_count` 不是正整数时 `Init()` 返回 `INVALID_ARGUMENT`。
+
+### 生命周期与内存注册
+
+- `Init()` 只保存上述两个参数，**不**调用 libndskv；`RegisterRegions()` 累积内存段，
+  数量达到（可以超过）`block_count` 时才调用一次 `NDS::initMulti`，此时返回的
+  `registeredRegions` 的 `handle` 从 1 递增、`tokenId` 恒为 0。未达门限时返回 `OK` 且
+  `registeredRegions` 为空，等待后续调用。
+- 所有传给 libndskv 的缓冲区地址都必须落在注册区间内，因此应当把**全部**业务缓冲区
+  作为 region 交给 `RegisterRegions()`。
+- `initMulti` 调用成功后再调 `RegisterRegions()` 返回 `INVALID_ARGUMENT`（`regions
+  already registered`）；libndskv 没有动态注册接口，`initMulti` 失败时会丢弃已累积的
+  region，便于重新提交。
+- 数据接口的就绪状态：未调 `Init()` → `NOT_INITIALIZED`；已调 `Init()` 但
+  `initMulti` 尚未成功 → `BUFFER_NOT_REGISTERED`（`DeleteAsync` 不访问存储，只需
+  `Init()`）。
+- `Shutdown()` 只是等待已提交任务完成（libndskv 无 shutdown 接口），`UnregisterRegions()`
+  是空实现，二者都返回 `OK`。
+
+### 批量 IO 只区分“全部成功”和“失败”
+
+`NDS::batchGet/batchPut/batchGetSegs/batchPutSegs` 只返回**失败的 block 个数**，不告诉
+调用方是哪几个 block 失败。因此 `LoadAsync`/`StoreAsync` **不会**返回
+`PARTIAL_FAILED`：
+
+- 全部成功 → `result.status == OK`，`entryStatus` 全为 `OK`；
+- 只要有 block 失败（含 libndskv 因参数非法返回 `-1`）→ `result.status == IO_ERROR`，
+  且 `entryStatus` 中**每个** entry 都是 `IO_ERROR`。
+
+需要精确的逐 key 结果时，请一个请求只放一个 key。
+
+### 键、命名空间与多段
+
+- `CacheKey` 必须持有 `BinaryKey`，否则提交时返回 `INVALID_ARGUMENT`（`DeleteAsync` 同样
+  校验）。
+- `BinaryKey` → `blockIdLow` 固定按**小端**转换（`key[0]` 是最低字节），与主机字节序无关；
+  `blockIdHigh` 恒为 0。
+- `IoOptions::kvns` 不能为空，其 `nsid = XXH32(kvns, seed=5381)`。
+- 同一个 key 的多个 entry 视为该 block 的多个数据段：内部按 `offset` 升序排列后要求首段
+  `offset == 0` 且各段连续（libndskv 的 segs 接口按长度前缀和从 slot offset 0 铺开），
+  否则提交时返回 `INVALID_ARGUMENT`；此时整批走 `batchGetSegs`/`batchPutSegs`，否则走
+  `batchGet`/`batchPut`（单段时 `entry.offset` 原样传给 libndskv）。注意“整批走 segs”
+  的判定：只要有一个 key 是多段，**所有** key 的首段都必须是 `offset == 0`（只含一个
+  entry 的 key 也一样，它的 `offset` 在 segs 路径下不会被使用）。
+- `QueryAsync` 的 `prefixHitKeys` 即 `NDS::isExists` 的返回值（前缀命中数），`exists` 中
+  从第一个缺失 key 起全为 0，`valueSizes` 恒为空（libndskv 不返回 value size）。
+- `DeleteAsync` 只是提交一个立即成功的任务（libndskv 无删除接口，数据仍在）。
+- 空 `keys`/`entries` 返回 `INVALID_ARGUMENT`。
+
+### 异步任务
+
+- 提交时在调用线程完成参数校验（题目中的失败都是同步返回，且不占用 taskId），随后由
+  **单个 worker 线程**按提交顺序执行 `NDS::*` 同步调用。
+- `IoOptions::prerequisite` 在 worker 上、IO 之前执行一次（四个接口都支持）：返回错误则
+  任务以该 Status 结束且不做 IO，抛异常则记为 `INTERNAL_ERROR`。
+- `Check()` 不消费任务；已完成或未知 taskId 返回 `true`。`Wait()` 消费任务（超时也消费）
+  `timeoutMs == 0` 使用 `KvClientConfig::defaultWaitTimeoutMs`（为 0 时回退到 100ms），
+  超时返回 `TIMEOUT`，未知 taskId 返回 `TASK_NOT_FOUND`，返回值恒等于 `result.status`。
 
 ### 关键编译选项
 
