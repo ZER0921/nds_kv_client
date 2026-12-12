@@ -77,6 +77,8 @@ cmake -S . -B build -DNDS_KV_BACKEND=external \
 两者导出同名 `NDS::*` 符号，不能同时链接。内存版的行为说明、`value_size` 配置方式与
 测试辅助接口见 [`third_party/ndskv/memory/README.md`](third_party/ndskv/memory/README.md)。
 
+### 关键编译选项
+
 使用的关键编译选项（已在 `CMakeLists.txt` 中设置）：
 
 - `-std=c++17`
