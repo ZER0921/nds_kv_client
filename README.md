@@ -146,7 +146,7 @@ cmake -S . -B build -DNDS_KV_BACKEND=external \
 
 ### 异步任务
 
-- 提交时在调用线程完成参数校验（题目中的失败都是同步返回，且不占用 taskId），随后由
+- 提交时在调用线程完成参数校验（失败同步返回，且不占用 taskId），随后由
   **单个 worker 线程**按提交顺序执行 `NDS::*` 同步调用。
 - `IoOptions::prerequisite` 在 worker 上、IO 之前执行一次（四个接口都支持）：返回错误则
   任务以该 Status 结束且不做 IO，抛异常则记为 `INTERNAL_ERROR`。
