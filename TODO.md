@@ -14,12 +14,6 @@
 
 ## 待办
 
-- [ ] 输出一个测试用例列表，描述每个用例的测试场景
-  - 范围：`tests/` 下 4 个测试文件共 74 个用例（client 48 + memory 18 + config 4 + hash 4）
-  - 期望形式待定：按文件分组、每条一行（用例名 + 场景 + 关键断言），
-    落在哪个文件也待定（`README.md` 的测试章节 / 单独的 `TESTCASES.md`）
-  - 注：`tests/` 里的测试代码本身已带分节注释，可作为整理的素材
-
 - [ ] 分析：使用单 worker 线程提交异步任务，会不会存在性能瓶颈
   - 关注点：串行化导致 IO 无并发（吞吐 ≈ 1 / 单次 libndskv 同步调用耗时）、
     批量粒度是否足够大、worker 上的 `IoOptions::prerequisite` 与数据拷贝占比、
@@ -27,3 +21,9 @@
   - 可能的改进方向（需先确认 libndskv 的并发安全性）：
     按 nsid / key 分片的多 worker、提交线程直接执行（inline）策略、
     任务队列限流（复用 `KvClientConfig::maxInflightTasks`）
+
+- [ ] 输出一个测试用例列表，描述每个用例的测试场景
+  - 范围：`tests/` 下 4 个测试文件共 74 个用例（client 48 + memory 18 + config 4 + hash 4）
+  - 期望形式待定：按文件分组、每条一行（用例名 + 场景 + 关键断言），
+    落在哪个文件也待定（`README.md` 的测试章节 / 单独的 `TESTCASES.md`）
+  - 注：`tests/` 里的测试代码本身已带分节注释，可作为整理的素材
