@@ -254,26 +254,51 @@ std::uint64_t BinaryKeyToBlockIdLow(const BinaryKey& key)
 // Lifecycle
 // ---------------------------------------------------------------------------------------
 
-// The worker is started in the constructor body: every member (queue mutex, condition
-// variables, task table) has to be constructed before the thread can touch it.
-NDSKvClient::NDSKvClient()
-{
-    worker_ = std::thread(&NDSKvClient::WorkerLoop, this);
-}
+NDSKvClient::NDSKvClient() = default;
 
 NDSKvClient::~NDSKvClient()
 {
+    // Shutdown() normally stopped the worker already; this covers clients that are destroyed
+    // without it.
+    StopWorker();
+}
+
+void NDSKvClient::StartWorker()
+{
     {
         std::lock_guard<std::mutex> lock{queueMutex_};
+        if (workerRunning_) { return; }
+        workerRunning_ = true;
+    }
+    // Started from the method body rather than the constructor initializer list so that every
+    // member the worker touches is constructed before it can run.
+    worker_ = std::thread(&NDSKvClient::WorkerLoop, this);
+}
+
+void NDSKvClient::StopWorker()
+{
+    std::thread worker;
+    {
+        std::lock_guard<std::mutex> lock{queueMutex_};
+        if (!workerRunning_) { return; }
+        // Clearing workerRunning_ under the queue lock makes a concurrent Enqueue() fail
+        // instead of queueing a task that no worker would ever run.
+        workerRunning_ = false;
         stop_ = true;
+        worker = std::move(worker_);
     }
     queueCv_.notify_all();
-    if (worker_.joinable()) { worker_.join(); }
+    // The worker drains the tasks accepted before stop_ was set, then exits.
+    if (worker.joinable()) { worker.join(); }
 }
 
 Status NDSKvClient::Init(const KvClientConfig& config)
 {
     std::lock_guard<std::mutex> lock{configMutex_};
+    if (shutdown_.load()) {
+        return Status::Error(StatusCode::NOT_INITIALIZED,
+                             "this client has been shut down; create a new client instead");
+    }
     if (registered_.load()) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              "Init() cannot reconfigure a client whose regions are registered");
@@ -304,15 +329,19 @@ Status NDSKvClient::Init(const KvClientConfig& config)
     defaultWaitTimeoutMs_ = config.defaultWaitTimeoutMs != 0 ? config.defaultWaitTimeoutMs
                                                              : kFallbackWaitTimeoutMs;
     initCalled_ = true;
+    StartWorker();
     return Status::OK();
 }
 
 Status NDSKvClient::Shutdown()
 {
-    // libndskv has no shutdown entry point: wait for the tasks already accepted. The client
-    // stays usable afterwards; the worker thread is joined by the destructor.
-    std::unique_lock<std::mutex> lock{queueMutex_};
-    idleCv_.wait(lock, [this] { return pending_ == 0; });
+    // libndskv has no shutdown entry point: stop the worker after draining the tasks already
+    // accepted. The client is terminal afterwards (Init() and IO fail with NOT_INITIALIZED),
+    // but the results of drained tasks stay collectable through Wait().
+    std::lock_guard<std::mutex> lock{configMutex_};
+    shutdown_ = true;
+    initCalled_ = false;
+    StopWorker();
     return Status::OK();
 }
 
@@ -654,10 +683,20 @@ Status NDSKvClient::Enqueue(std::function<TaskResult()> run, TaskId& taskId)
         taskId = task->id;
         tasks_.emplace(task->id, task);
     }
+    bool queued = false;
     {
         std::lock_guard<std::mutex> lock{queueMutex_};
-        queue_.push_back(task);
-        ++pending_;
+        queued = workerRunning_;
+        if (queued) { queue_.push_back(task); }
+    }
+    if (!queued) {
+        // Shutdown() stopped the worker in the meantime: drop the task instead of queueing it
+        // for a worker that will never run it.
+        std::lock_guard<std::mutex> lock{taskMutex_};
+        tasks_.erase(task->id);
+        taskId = kInvalidTaskId;
+        return Status::Error(StatusCode::NOT_INITIALIZED,
+                             "the worker is not running, the client cannot accept IO");
     }
     queueCv_.notify_one();
     return Status::OK();
@@ -669,6 +708,8 @@ void NDSKvClient::WorkerLoop()
         std::shared_ptr<Task> task;
         {
             std::unique_lock<std::mutex> lock{queueMutex_};
+            // After StopWorker() set stop_, the loop keeps draining the queue and only exits
+            // once nothing is left.
             queueCv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
             if (queue_.empty()) { return; }
             task = std::move(queue_.front());
@@ -693,11 +734,6 @@ void NDSKvClient::WorkerLoop()
             task->done = true;
         }
         task->cv.notify_all();
-
-        {
-            std::lock_guard<std::mutex> lock{queueMutex_};
-            if (--pending_ == 0) { idleCv_.notify_all(); }
-        }
     }
 }
 

@@ -71,6 +71,18 @@ kv::CacheKey Key(std::uint64_t id)
     return kv::CacheKey::FromBytes(MakeBinaryKey(id));
 }
 
+// Number of threads of this process; 0 when /proc is unavailable.
+std::size_t ThreadCount()
+{
+    std::error_code error;
+    std::size_t count = 0;
+    for (auto it = std::filesystem::directory_iterator{"/proc/self/task", error};
+         !error && it != std::filesystem::directory_iterator{}; it.increment(error)) {
+        ++count;
+    }
+    return count;
+}
+
 class NdsKvClientTest : public ::testing::Test {
 protected:
     void SetUp() override
@@ -408,6 +420,74 @@ TEST_F(NdsKvClientTest, ShutdownWaitsForPendingTasks)
     // Shutdown drained the task, so its result is available right away.
     EXPECT_TRUE(client_->Check(taskId));
     EXPECT_EQ(WaitTask(taskId).status.code, kv::StatusCode::OK);
+}
+
+TEST_F(NdsKvClientTest, InitStartsWorkerAndShutdownStopsIt)
+{
+    const std::size_t base = ThreadCount();
+    if (base == 0) { GTEST_SKIP() << "/proc/self/task is not available"; }
+
+    CreateClient();
+    EXPECT_EQ(ThreadCount(), base);  // the constructor does not start a worker
+
+    InitClient(1);
+    EXPECT_EQ(ThreadCount(), base + 1);  // Init starts the single worker
+
+    EXPECT_EQ(client_->Shutdown().code, kv::StatusCode::OK);
+    EXPECT_EQ(ThreadCount(), base);  // Shutdown joined the worker
+    // Shutdown is idempotent and the destructor then has nothing left to join.
+    EXPECT_EQ(client_->Shutdown().code, kv::StatusCode::OK);
+    client_.reset();
+    EXPECT_EQ(ThreadCount(), base);
+}
+
+TEST_F(NdsKvClientTest, DestructorStopsWorkerWithoutShutdown)
+{
+    const std::size_t base = ThreadCount();
+    if (base == 0) { GTEST_SKIP() << "/proc/self/task is not available"; }
+
+    InitClient(1);
+    ASSERT_EQ(ThreadCount(), base + 1);
+    client_.reset();
+    EXPECT_EQ(ThreadCount(), base);
+}
+
+TEST_F(NdsKvClientTest, IoAfterShutdownFails)
+{
+    RegisterPool(1);
+    Stage(0, 32, 1);
+    Stage(1, 32, 2);
+    kv::TaskId storeId = kv::kInvalidTaskId;
+    ASSERT_EQ(client_->StoreAsync({Buffer(1, Slot(0), 32)}, storeId, Options()).code,
+              kv::StatusCode::OK);
+    EXPECT_EQ(WaitTask(storeId).status.code, kv::StatusCode::OK);
+
+    ASSERT_EQ(client_->Shutdown().code, kv::StatusCode::OK);
+
+    // Shutdown is terminal: the worker is gone, so neither IO nor a second Init is accepted.
+    kv::TaskId taskId = kv::kInvalidTaskId;
+    EXPECT_EQ(client_->QueryAsync({Key(1)}, taskId, Options()).code,
+              kv::StatusCode::NOT_INITIALIZED);
+    EXPECT_EQ(client_->LoadAsync({Buffer(1, Slot(1), 32)}, taskId, Options()).code,
+              kv::StatusCode::NOT_INITIALIZED);
+    EXPECT_EQ(client_->StoreAsync({Buffer(1, Slot(1), 32)}, taskId, Options()).code,
+              kv::StatusCode::NOT_INITIALIZED);
+    EXPECT_EQ(client_->DeleteAsync({Key(1)}, taskId, Options()).code,
+              kv::StatusCode::NOT_INITIALIZED);
+    EXPECT_EQ(client_->RegisterRegions(PoolRegions(1), registered_).code,
+              kv::StatusCode::NOT_INITIALIZED);
+    EXPECT_EQ(client_->Init(MakeConfig(1)).code, kv::StatusCode::NOT_INITIALIZED);
+    EXPECT_EQ(taskId, kv::kInvalidTaskId);
+}
+
+TEST_F(NdsKvClientTest, ShutdownWithoutInitIsTerminal)
+{
+    CreateClient();
+    EXPECT_EQ(client_->Shutdown().code, kv::StatusCode::OK);
+    EXPECT_EQ(client_->Init(MakeConfig(1)).code, kv::StatusCode::NOT_INITIALIZED);
+    kv::TaskId taskId = kv::kInvalidTaskId;
+    EXPECT_EQ(client_->QueryAsync({Key(1)}, taskId, Options()).code,
+              kv::StatusCode::NOT_INITIALIZED);
 }
 
 // ---------------------------------------------------------------------------------------

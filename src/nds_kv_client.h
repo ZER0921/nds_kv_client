@@ -73,7 +73,13 @@ std::uint64_t BinaryKeyToBlockIdLow(const BinaryKey& key);
 //
 // * Asynchronous execution: submissions are validated on the calling thread and then run in
 //   submission order on a single worker thread (that worker also runs IoOptions::prerequisite,
-//   for every operation, before the IO itself).
+//   for every operation, before the IO itself). The worker is created by Init() and stopped
+//   (after draining every accepted task) by Shutdown(); the destructor stops it as well if
+//   Shutdown() was never called.
+//
+// * Shutdown() is terminal: it stops the worker, so afterwards Init() and every IO call fail
+//   with NOT_INITIALIZED. Tasks accepted before Shutdown() are finished, and their results
+//   remain collectable through Wait().
 class NDSKvClient final : public KvClient {
 public:
     NDSKvClient();
@@ -112,6 +118,10 @@ private:
     };
 
     void WorkerLoop();
+    // Starts/stops the single worker thread; both are idempotent. Shutdown() stops it after
+    // the worker drained the tasks accepted so far.
+    void StartWorker();
+    void StopWorker();
     // Registers a task in the task table and hands it to the worker.
     Status Enqueue(std::function<TaskResult()> run, TaskId& taskId);
     // NOT_INITIALIZED before Init(), BUFFER_NOT_REGISTERED until initMulti() succeeded.
@@ -121,9 +131,10 @@ private:
     std::thread worker_;
     std::mutex queueMutex_;
     std::condition_variable queueCv_;
-    std::condition_variable idleCv_;
     std::deque<std::shared_ptr<Task>> queue_;
-    std::size_t pending_{0};
+    // Both flags are guarded by queueMutex_. `workerRunning_` is false before Init() and after
+    // Shutdown(), so no task can be queued without a worker to run it.
+    bool workerRunning_{false};
     bool stop_{false};
 
     std::mutex taskMutex_;
@@ -138,6 +149,7 @@ private:
     std::vector<RegisteredMemory> registeredRegions_;
     std::atomic<bool> initCalled_{false};
     std::atomic<bool> registered_{false};
+    std::atomic<bool> shutdown_{false};
     std::atomic<std::uint64_t> defaultWaitTimeoutMs_{0};
 };
 

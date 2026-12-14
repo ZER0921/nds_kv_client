@@ -111,8 +111,13 @@ cmake -S . -B build -DNDS_KV_BACKEND=external \
 - 数据接口的就绪状态：未调 `Init()` → `NOT_INITIALIZED`；已调 `Init()` 但
   `initMulti` 尚未成功 → `BUFFER_NOT_REGISTERED`（`DeleteAsync` 不访问存储，只需
   `Init()`）。
-- `Shutdown()` 只是等待已提交任务完成（libndskv 无 shutdown 接口），`UnregisterRegions()`
-  是空实现，二者都返回 `OK`。
+- worker 线程由 `Init()` 创建、由 `Shutdown()` 停止（构造/析构不直接管理线程，析构时
+  若未 `Shutdown()` 会兜底停止）。`Shutdown()` 会先把已提交的任务执行完再 join，因此
+  `Shutdown()` 返回时这些任务的结果仍可用 `Wait()` 取回。
+- `Shutdown()` 是**终态**（libndskv 本身没有 shutdown 接口）：之后 `Init()`、
+  `RegisterRegions()` 以及 `QueryAsync/LoadAsync/StoreAsync/DeleteAsync` 都返回
+  `NOT_INITIALIZED`，需要继续使用请新建一个 client。`Shutdown()` 可重复调用。
+- `UnregisterRegions()` 是空实现，返回 `OK`。
 
 ### 批量 IO 只区分“全部成功”和“失败”
 
@@ -147,7 +152,9 @@ cmake -S . -B build -DNDS_KV_BACKEND=external \
 ### 异步任务
 
 - 提交时在调用线程完成参数校验（失败同步返回，且不占用 taskId），随后由
-  **单个 worker 线程**按提交顺序执行 `NDS::*` 同步调用。
+  **单个 worker 线程**（`Init()` 创建、`Shutdown()` 停止）按提交顺序执行 `NDS::*` 同步调用。
+  该校验与控制台线程无关，因此多线程并发提交是安全的；但 `Init()`/`Shutdown()` 属于
+  生命周期调用，不要与其他生命周期调用并发使用。
 - `IoOptions::prerequisite` 在 worker 上、IO 之前执行一次（四个接口都支持）：返回错误则
   任务以该 Status 结束且不做 IO，抛异常则记为 `INTERNAL_ERROR`。
 - `Check()` 不消费任务；已完成或未知 taskId 返回 `true`。`Wait()` 消费任务（超时也消费）
