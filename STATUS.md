@@ -5,8 +5,8 @@
 ## 一句话状态
 
 库骨架、构建脚本、内存版 libndskv、`NDSKvClient` + `kv::CreateKvClient()` 均已实现并提交，
-`include/kv_client.h` 中所有符号都有定义；**74 个单元测试全绿**（client 48 + memory 18 +
-config 4 + hash 4），另通过 TSan / ASan+UBSan+LSan 全量验证。
+`include/kv_client.h` 中所有符号都有定义；**79 个单元测试全绿**（client 52 + memory 18 +
+config 5 + hash 4），另通过 TSan / ASan+UBSan+LSan 全量验证。
 
 ## 仓库与构建
 
@@ -70,11 +70,15 @@ CMake 目标：`nds_kv_client`（SHARED，SDK 本体）、`nds_kv_memory`（SHAR
 - **批量结果全有或全无**：libndskv 只返回失败 block 数、无法定位，故任何失败都让整个任务
   `IO_ERROR` 且所有 entryStatus 为 `IO_ERROR`（不产生 `PARTIAL_FAILED`）；已写入代码注释与 README
 - `DeleteAsync` → 校验后提交立即成功的任务（libndskv 无删除接口）；`UnregisterRegions` 空实现
-- 异步机制：提交时在调用线程做参数校验（失败同步返回、不分配 taskId），随后由**单 worker
-  线程**按序执行；`IoOptions::prerequisite` 四个接口都支持，在 worker 上 IO 前执行一次，
-  失败则任务以该 Status 结束、异常 → `INTERNAL_ERROR`
-- worker 生命周期跟随 `Init`/`Shutdown`：`Init` 创建线程，`Shutdown` 先 drain 已提交任务
-  再 join（结果仍可 `Wait` 取回）；构造函数不建线程，析构在未 `Shutdown` 时兜底 join。
+- 异步机制：提交时在调用线程做参数校验（失败同步返回、不分配 taskId），随后进入共享任务
+  队列，由 **worker 线程池**（默认 4 个，`attrs["worker_thread_num"]` 配置，上限 16）
+  并发执行；`IoOptions::prerequisite` 四个接口都支持，在 worker 上 IO 前执行一次（多
+  worker 下会并发执行，回调需线程安全），失败则任务以该 Status 结束、异常 →
+  `INTERNAL_ERROR`
+- **不保证跨任务顺序**（含同一 key 的两个任务），read-after-write 请依赖 `Wait` 完成事件；
+  `worker_thread_num=1` 时恰好 FIFO 但不是契约。任务队列无界，`maxInflightTasks` 不生效
+- worker 生命周期跟随 `Init`/`Shutdown`：`Init` 创建线程池，`Shutdown` 先 drain 已提交任务
+  再 join 全部 worker（结果仍可 `Wait` 取回）；构造函数不建线程，析构在未 `Shutdown` 时兜底。
   `Shutdown` 是终态：之后 `Init`/`RegisterRegions`/四个 IO 接口都返回 `NOT_INITIALIZED`
 - `Check` 不消费（已完成/未知 id 都返回 true）；`Wait` 必消费（超时也消费），
   `timeoutMs==0` 用 `defaultWaitTimeoutMs`（为 0 时回退 100ms），未知 id → `TASK_NOT_FOUND`
@@ -85,10 +89,10 @@ CMake 目标：`nds_kv_client`（SHARED，SDK 本体）、`nds_kv_memory`（SHAR
 
 | 文件 | 数量 | 覆盖 |
 | --- | --- | --- |
-| `tests/kv_client_config_test.cc` | 4 | draft 配置进 attrs、别名归一、加载重置、缺文件 NOT_FOUND |
+| `tests/kv_client_config_test.cc` | 5 | draft 配置进 attrs、别名归一、`client.worker_thread_num` 归一、加载重置、缺文件 NOT_FOUND |
 | `tests/kv_namespace_hash_test.cc` | 4 | seed、真实环境 kvns/nsid 对、参考值、稳定性 |
 | `tests/nds_memory_test.cc` | 18 | 内存版 libndskv 的 put/get、offset、短写、MR 越界、批量/多段、value_size 配置等 |
-| `tests/nds_kv_client_test.cc` | 48 | 生命周期（Init 建线程/Shutdown 停线程、Shutdown 终态）、注册门限、就绪状态码、参数校验、Query 前缀语义与 nsid 隔离、单段与多段 Load/Store、失败全有或全无、小端 key 编码、Delete、Check/Wait/超时消费、prerequisite 成功/失败/异常、并发提交 |
+| `tests/nds_kv_client_test.cc` | 52 | worker 线程池（默认 4、配置文件配置、上限 16、非法值拒绝、真并发证明、Init 建池/Shutdown 停池）、Shutdown 终态、注册门限、就绪状态码、参数校验、Query 前缀语义与 nsid 隔离、单段与多段 Load/Store、失败全有或全无、小端 key 编码、Delete、Check/Wait/超时消费、prerequisite 成功/失败/异常、并发提交 |
 
 约定：client/memory 测试仅在 `NDS_KV_BACKEND=memory` 时参与构建；fixture 建临时目录写
 `nds_wrapper.conf`（`value_size=4096`）与 client 配置，注册一块 pool（16×4096）后用
@@ -107,8 +111,11 @@ CMake 目标：`nds_kv_client`（SHARED，SDK 本体）、`nds_kv_memory`（SHAR
   构造前就加锁（UB）。现在线程只在 `Init()` 里创建（此时所有成员已构造），TSan 全量 0 告警。
 - `libnds_kv_client.so` 现在真正依赖后端：`nm -D --undefined-only` 有 6 个 `NDS::*`，
   `NEEDED` 含 `libnds_kv_memory.so`（memory 后端）。
-- 未做：无取消/限流（`maxInflightTasks` 等配置被忽略）、`RegisteredMemory.tokenId` 恒 0、
-  `KVBuffer.mrKey` 不参与（libndskv 只按地址校验 MR）、`Shutdown` 后不可重入（需新建 client）。
+- 未做：无取消/限流/背压（`maxInflightTasks` 等配置被忽略）、`RegisteredMemory.tokenId` 恒 0、
+  `KVBuffer.mrKey` 不参与（libndskv 只按地址校验 MR）、`Shutdown` 后不可重入（需新建 client）、
+  无性能基准（`-DNDS_KV_BUILD_BENCH` 未实现；内存后端有全局锁，多 worker 收益只能真机验证）。
+- 多 worker 的前提是厂商 SDK `nds_kv_*` 线程安全：真机 wrapper 数据路径无共享可写状态、
+  `task_id` 用原子递增，客户端侧无阻塞，但真机并发验证由用户侧执行。
 - 未在真机验证：`NDS_KV_BACKEND=external` 只做过编译路径设计，本机无 `libndskv.so`。
   真机语义参考：`~/dev/pynds_kv/vllm/NDS3.0/nds_wrapper.cpp`、`nds_c_adapter.cpp`。
 
@@ -121,3 +128,6 @@ CMake 目标：`nds_kv_client`（SHARED，SDK 本体）、`nds_kv_memory`（SHAR
 - `BinaryKey -> blockIdLow` 小端；批量 IO 失败无 `PARTIAL_FAILED`；`Init` 后未注册返回
   `BUFFER_NOT_REGISTERED`；空输入与空 `kvns` 返回 `INVALID_ARGUMENT`；注册成功后重复
   `RegisterRegions` 返回 `INVALID_ARGUMENT`
+- 多 worker 采用方案 A（共享队列 + N 消费者），**不保序**；worker 数由配置文件
+  `client.worker_thread_num` 配置、默认 4、上限 16；`LoadFromFile` 为此新增一个白名单键
+  （对上游的唯一扩展）

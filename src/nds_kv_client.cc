@@ -44,6 +44,10 @@
 #include "kv_namespace_hash.h"
 #include "nds_interface.h"
 
+#if defined(__linux__)
+#include <pthread.h>
+#endif
+
 namespace kv {
 namespace {
 
@@ -55,13 +59,34 @@ constexpr std::uint32_t kRegisteredTokenId = 0;
 
 constexpr const char* kConfigPathAttr = "view.config_path";
 constexpr const char* kBlockCountAttr = "contiguous_block_affinity.block_count";
+constexpr const char* kWorkerCountAttr = "worker_thread_num";
+
+// Worker pool sizing: libndskv exposes only blocking calls, so IO overlaps only across
+// threads. The count comes from the `worker_thread_num` attr (see LoadFromFile) and is
+// clamped to a sane upper bound.
+constexpr std::size_t kDefaultWorkerCount = 4;
+constexpr std::size_t kMaxWorkerCount = 16;
+
+// Truncates `name` to the 16 byte limit of pthread_setname_np and applies it to the calling
+// thread (Linux only, debugging aid for gdb/top -H).
+void SetCurrentThreadName(const std::string& name)
+{
+#if defined(__linux__)
+    if (pthread_setname_np(pthread_self(), name.substr(0, 15).c_str()) != 0) {
+        // Best effort only: threading still works when the name cannot be set.
+    }
+#else
+    static_cast<void>(name);
+#endif
+}
 
 std::uint8_t* ToPointer(std::uint64_t addr)
 {
     return reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(addr));
 }
 
-bool ParseBlockCount(const std::string& text, std::size_t& value)
+// Parses a positive decimal size attribute (block count, worker count).
+bool ParsePositiveCount(const std::string& text, std::size_t& value)
 {
     const char* begin = text.data();
     const char* end = text.data() + text.size();
@@ -258,38 +283,44 @@ NDSKvClient::NDSKvClient() = default;
 
 NDSKvClient::~NDSKvClient()
 {
-    // Shutdown() normally stopped the worker already; this covers clients that are destroyed
+    // Shutdown() normally stopped the workers already; this covers clients that are destroyed
     // without it.
-    StopWorker();
+    StopWorkers();
 }
 
-void NDSKvClient::StartWorker()
+void NDSKvClient::StartWorkers()
 {
     {
         std::lock_guard<std::mutex> lock{queueMutex_};
-        if (workerRunning_) { return; }
-        workerRunning_ = true;
+        if (workersRunning_) { return; }
+        workersRunning_ = true;
     }
     // Started from the method body rather than the constructor initializer list so that every
-    // member the worker touches is constructed before it can run.
-    worker_ = std::thread(&NDSKvClient::WorkerLoop, this);
+    // member a worker touches is constructed before it can run.
+    workers_.reserve(workerCount_);
+    for (std::size_t i = 0; i < workerCount_; ++i) {
+        workers_.emplace_back(&NDSKvClient::WorkerLoop, this, i);
+    }
 }
 
-void NDSKvClient::StopWorker()
+void NDSKvClient::StopWorkers()
 {
-    std::thread worker;
+    std::vector<std::thread> workers;
     {
         std::lock_guard<std::mutex> lock{queueMutex_};
-        if (!workerRunning_) { return; }
-        // Clearing workerRunning_ under the queue lock makes a concurrent Enqueue() fail
+        if (!workersRunning_) { return; }
+        // Clearing workersRunning_ under the queue lock makes a concurrent Enqueue() fail
         // instead of queueing a task that no worker would ever run.
-        workerRunning_ = false;
+        workersRunning_ = false;
         stop_ = true;
-        worker = std::move(worker_);
+        workers = std::move(workers_);
+        workers_.clear();
     }
     queueCv_.notify_all();
-    // The worker drains the tasks accepted before stop_ was set, then exits.
-    if (worker.joinable()) { worker.join(); }
+    // Every worker drains the tasks accepted before stop_ was set, then exits.
+    for (auto& worker : workers) {
+        if (worker.joinable()) { worker.join(); }
+    }
 }
 
 Status NDSKvClient::Init(const KvClientConfig& config)
@@ -317,31 +348,44 @@ Status NDSKvClient::Init(const KvClientConfig& config)
                              std::string{"config attrs must contain '"} + kBlockCountAttr + "'");
     }
     std::size_t parsedBlockCount = 0;
-    if (!ParseBlockCount(blockCount->second, parsedBlockCount)) {
+    if (!ParsePositiveCount(blockCount->second, parsedBlockCount)) {
         return Status::Error(StatusCode::INVALID_ARGUMENT,
                              std::string{"'"} + kBlockCountAttr +
                                  "' must be a positive integer, got '" + blockCount->second + "'");
     }
 
+    std::size_t workerCount = kDefaultWorkerCount;
+    const auto workerCountAttr = config.attrs.find(kWorkerCountAttr);
+    if (workerCountAttr != config.attrs.end()) {
+        if (!ParsePositiveCount(workerCountAttr->second, workerCount)) {
+            return Status::Error(StatusCode::INVALID_ARGUMENT,
+                                 std::string{"'"} + kWorkerCountAttr +
+                                     "' must be a positive integer, got '" +
+                                     workerCountAttr->second + "'");
+        }
+        workerCount = std::min(workerCount, kMaxWorkerCount);
+    }
+
     ndsConfigPath_ = configPath->second;
     blockCount_ = parsedBlockCount;
+    workerCount_ = workerCount;
     pendingRegions_.clear();
     defaultWaitTimeoutMs_ = config.defaultWaitTimeoutMs != 0 ? config.defaultWaitTimeoutMs
                                                              : kFallbackWaitTimeoutMs;
     initCalled_ = true;
-    StartWorker();
+    StartWorkers();
     return Status::OK();
 }
 
 Status NDSKvClient::Shutdown()
 {
-    // libndskv has no shutdown entry point: stop the worker after draining the tasks already
+    // libndskv has no shutdown entry point: stop the workers after draining the tasks already
     // accepted. The client is terminal afterwards (Init() and IO fail with NOT_INITIALIZED),
     // but the results of drained tasks stay collectable through Wait().
     std::lock_guard<std::mutex> lock{configMutex_};
     shutdown_ = true;
     initCalled_ = false;
-    StopWorker();
+    StopWorkers();
     return Status::OK();
 }
 
@@ -686,12 +730,12 @@ Status NDSKvClient::Enqueue(std::function<TaskResult()> run, TaskId& taskId)
     bool queued = false;
     {
         std::lock_guard<std::mutex> lock{queueMutex_};
-        queued = workerRunning_;
+        queued = workersRunning_;
         if (queued) { queue_.push_back(task); }
     }
     if (!queued) {
-        // Shutdown() stopped the worker in the meantime: drop the task instead of queueing it
-        // for a worker that will never run it.
+        // Shutdown() stopped the workers in the meantime: drop the task instead of queueing
+        // it for workers that will never run it.
         std::lock_guard<std::mutex> lock{taskMutex_};
         tasks_.erase(task->id);
         taskId = kInvalidTaskId;
@@ -702,14 +746,16 @@ Status NDSKvClient::Enqueue(std::function<TaskResult()> run, TaskId& taskId)
     return Status::OK();
 }
 
-void NDSKvClient::WorkerLoop()
+void NDSKvClient::WorkerLoop(std::size_t index)
 {
+    SetCurrentThreadName("nds-worker-" + std::to_string(index));
     for (;;) {
         std::shared_ptr<Task> task;
         {
             std::unique_lock<std::mutex> lock{queueMutex_};
-            // After StopWorker() set stop_, the loop keeps draining the queue and only exits
-            // once nothing is left.
+            // After StopWorkers() set stop_, the loop keeps draining the queue and only exits
+            // once nothing is left (whichever worker gets a task runs it, so no task is
+            // dropped as long as one worker is still draining).
             queueCv_.wait(lock, [this] { return stop_ || !queue_.empty(); });
             if (queue_.empty()) { return; }
             task = std::move(queue_.front());

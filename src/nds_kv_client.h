@@ -71,11 +71,19 @@ std::uint64_t BinaryKeyToBlockIdLow(const BinaryKey& key);
 //   succeeds without touching storage (keys are still validated), Shutdown() only waits for
 //   tasks already accepted, UnregisterRegions() is a no-op.
 //
-// * Asynchronous execution: submissions are validated on the calling thread and then run in
-//   submission order on a single worker thread (that worker also runs IoOptions::prerequisite,
-//   for every operation, before the IO itself). The worker is created by Init() and stopped
-//   (after draining every accepted task) by Shutdown(); the destructor stops it as well if
-//   Shutdown() was never called.
+// * Asynchronous execution: submissions are validated on the calling thread and then queued
+//   to a pool of workers (default 4, configurable through the `worker_thread_num` attr, at
+//   most 16). libndskv offers no submit/wait split, so overlapping IO requires several
+//   threads; every worker also runs IoOptions::prerequisite before the IO itself, which means
+//   prerequisites may run concurrently and must be thread-safe.
+//   The workers are created by Init() and stopped (after draining every accepted task) by
+//   Shutdown(); the destructor stops them as well if Shutdown() was never called.
+//
+//   NO ORDERING IS GUARANTEED between tasks: a task submitted later may run - and complete -
+//   before an earlier one, including two tasks that touch the same key. Callers that need
+//   read-after-write have to observe the completion of the earlier task (Wait) instead of
+//   relying on submission order. A single worker (`worker_thread_num=1`) happens to run the
+//   tasks in submission order, but that is not part of the contract.
 //
 // * Shutdown() is terminal: it stops the worker, so afterwards Init() and every IO call fail
 //   with NOT_INITIALIZED. Tasks accepted before Shutdown() are finished, and their results
@@ -117,24 +125,26 @@ private:
         TaskResult result;
     };
 
-    void WorkerLoop();
-    // Starts/stops the single worker thread; both are idempotent. Shutdown() stops it after
-    // the worker drained the tasks accepted so far.
-    void StartWorker();
-    void StopWorker();
+    void WorkerLoop(std::size_t index);
+    // Starts/stops the worker pool; both are idempotent. Shutdown() stops the workers after
+    // they drained the tasks accepted so far.
+    void StartWorkers();
+    void StopWorkers();
     // Registers a task in the task table and hands it to the worker.
     Status Enqueue(std::function<TaskResult()> run, TaskId& taskId);
     // NOT_INITIALIZED before Init(), BUFFER_NOT_REGISTERED until initMulti() succeeded.
     Status CheckIoReady() const;
 
     // --- async machinery -------------------------------------------------------------
-    std::thread worker_;
+    // One shared queue drained by `workerCount_` workers, so tasks run concurrently and in no
+    // particular order (see the class comment).
+    std::vector<std::thread> workers_;
     std::mutex queueMutex_;
     std::condition_variable queueCv_;
     std::deque<std::shared_ptr<Task>> queue_;
-    // Both flags are guarded by queueMutex_. `workerRunning_` is false before Init() and after
-    // Shutdown(), so no task can be queued without a worker to run it.
-    bool workerRunning_{false};
+    // Both flags are guarded by queueMutex_. `workersRunning_` is false before Init() and
+    // after Shutdown(), so no task can be queued without a worker to run it.
+    bool workersRunning_{false};
     bool stop_{false};
 
     std::mutex taskMutex_;
@@ -145,6 +155,7 @@ private:
     std::mutex configMutex_;
     std::string ndsConfigPath_;
     std::size_t blockCount_{0};
+    std::size_t workerCount_{0};
     std::vector<MemoryRegion> pendingRegions_;
     std::vector<RegisteredMemory> registeredRegions_;
     std::atomic<bool> initCalled_{false};

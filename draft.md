@@ -39,12 +39,13 @@ Init接口仅保存KvClientConfig实例中attrs的两个配置参数
 - view.config_path表示调用initMulti时的配置文件路径
 - contiguous_block_affinity.block_count表示待注册的内存段数量；RegisterRegions接口在接收相应数量的内存段后，调用initMulti接口
 
-此外，NDSKvClient的异步任务由单个worker线程执行，该线程在Init接口中创建（不在构造函数中创建，避免线程在本对象成员构造完成前就开始运行）；因此重复调用Init接口时不会重复创建线程
+此外，NDSKvClient的异步任务由worker线程池执行，线程在Init接口中创建（不在构造函数中创建，避免线程在本对象成员构造完成前就开始运行）；因此重复调用Init接口时不会重复创建线程
+worker线程数从配置文件的client.worker_thread_num键读取（解析后放入attrs["worker_thread_num"]），默认4个，上限16个（超过按16处理），非法值（含0）时Init返回INVALID_ARGUMENT
 
 ### Shutdown接口
 
-libndskv没有shutdown相关接口，Shutdown接口不调用libndskv，但需要管理自己创建的worker线程
-- 先等待已提交的异步任务全部执行完成（排空），再停止并join worker线程
+libndskv没有shutdown相关接口，Shutdown接口不调用libndskv，但需要管理自己创建的worker线程池
+- 先等待已提交的异步任务全部执行完成（排空），再停止并join所有worker线程
 - Shutdown返回成功OK；此后该实例进入终态，Init/RegisterRegions/QueryAsync/LoadAsync/StoreAsync/DeleteAsync均返回StatusCode::NOT_INITIALIZED，如需继续使用请新建实例
 - Shutdown可重复调用；未调用Shutdown就析构时，由析构函数兜底停止worker线程
 - 排空后完成的任务结果仍然可以通过Wait接口取回
@@ -72,7 +73,10 @@ Check接口查询异步任务完成状态
 Wait接口阻塞等待异步任务完成，并获取任务结果
 
 libndskv的isExists/get/batchGet/batchGetSegs/put/batchPut/batchPutSegs接口都是同步的
-NDSKvClient的异步机制：提交接口在调用线程完成参数校验（校验失败同步返回错误，不分配taskId），随后把任务放入队列，由Init接口创建的单个worker线程按提交顺序执行同步的libndskv接口，任务完成后通知结果等待者
+NDSKvClient的异步机制：提交接口在调用线程完成参数校验（校验失败同步返回错误，不分配taskId），随后把任务放入共享队列，由Init接口创建的worker线程池并发执行同步的libndskv接口，任务完成后通知结果等待者
+libndskv没有"提交/等待"分离的接口，单次调用即阻塞到IO完成，因此IO重叠只能依赖多线程：worker线程数即客户端允许的最大IO并发度
+不保证跨任务顺序（后提交的任务可能先执行、先完成，包括操作同一key的两个任务）；需要read-after-write的场景应由调用方等待前一个任务的Wait完成事件。worker_thread_num=1时恰好按提交顺序执行，但不属于契约
+由于多个worker并发执行，IoOptions::prerequisite会被并发调用，回调必须线程安全；任务队列无界，目前不做背压
 
 ### nsid参数
 

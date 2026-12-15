@@ -94,8 +94,13 @@ cmake -S . -B build -DNDS_KV_BACKEND=external \
 | --- | --- |
 | `view.config_path` | 传给 `NDS::initMulti` 的 `path_nds_config`（非空） |
 | `contiguous_block_affinity.block_count` | 等待注册的内存段数量（正整数） |
+| `worker_thread_num` | worker 线程数，默认 **4**，上限 **16**（超出按 16 处理） |
 
-缺键、空值或 `block_count` 不是正整数时 `Init()` 返回 `INVALID_ARGUMENT`。
+配置文件里对应 `client.worker_thread_num=4`（`client.` 前缀在解析时被去掉；注意这是本仓库
+对上游 `config_utils.cc` 的唯一扩展，其余键与上游逐字节等价）。
+
+缺键、空值或 `block_count` 不是正整数时 `Init()` 返回 `INVALID_ARGUMENT`；
+`worker_thread_num` 不是正整数（含 `0`）时同样返回 `INVALID_ARGUMENT`。
 
 ### 生命周期与内存注册
 
@@ -151,12 +156,18 @@ cmake -S . -B build -DNDS_KV_BACKEND=external \
 
 ### 异步任务
 
-- 提交时在调用线程完成参数校验（失败同步返回，且不占用 taskId），随后由
-  **单个 worker 线程**（`Init()` 创建、`Shutdown()` 停止）按提交顺序执行 `NDS::*` 同步调用。
-  该校验与控制台线程无关，因此多线程并发提交是安全的；但 `Init()`/`Shutdown()` 属于
-  生命周期调用，不要与其他生命周期调用并发使用。
+- 提交时在调用线程完成参数校验（失败同步返回，且不占用 taskId），随后进入共享任务队列，
+  由 **worker 线程池**（默认 4 个，`Init()` 创建、`Shutdown()` 停止）并发执行 `NDS::*`
+  同步调用。libndskv 只有“提交即等待”的接口，IO 重叠只能靠多线程，因此 worker 数就是
+  客户端允许的最大 IO 并发度。
+- **不保证任何跨任务顺序**：后提交的任务可能先执行、先完成，包括两个操作同一 key 的任务。
+  需要 read-after-write 的场景请等待前一个任务的 `Wait()` 返回，而不要依赖提交顺序。
+  `worker_thread_num=1` 时“恰好”按提交顺序执行，但这不属于契约。
 - `IoOptions::prerequisite` 在 worker 上、IO 之前执行一次（四个接口都支持）：返回错误则
-  任务以该 Status 结束且不做 IO，抛异常则记为 `INTERNAL_ERROR`。
+  任务以该 Status 结束且不做 IO，抛异常则记为 `INTERNAL_ERROR`。多个 worker 会**并发**
+  调用 prerequisite，回调必须线程安全。
+- 任务队列无界：`KvClientConfig::maxInflightTasks` 目前不生效，客户端不做背压，调用方需
+  自行控制并发提交数量。
 - `Check()` 不消费任务；已完成或未知 taskId 返回 `true`。`Wait()` 消费任务（超时也消费）
   `timeoutMs == 0` 使用 `KvClientConfig::defaultWaitTimeoutMs`（为 0 时回退到 100ms），
   超时返回 `TIMEOUT`，未知 taskId 返回 `TASK_NOT_FOUND`，返回值恒等于 `result.status`。

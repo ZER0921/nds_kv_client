@@ -99,6 +99,20 @@ TEST_F(KvClientConfigTest, NormalizesHashTableAliasesIntoAttrs)
     EXPECT_EQ(config.attrs.size(), std::size_t{6});
 }
 
+TEST_F(KvClientConfigTest, LoadsWorkerThreadNumIntoAttrs)
+{
+    // NDSKvClient reads the worker count from attrs, so the "client." prefix is stripped.
+    ASSERT_TRUE(WriteConfig("client.worker_thread_num=8\n"));
+    KvClientConfig config;
+    ASSERT_TRUE(KvClientConfig::LoadFromFile(configPath_, config).ok());
+    EXPECT_EQ(config.attrs.at("worker_thread_num"), "8");
+
+    // The camel case alias lands on the same key.
+    ASSERT_TRUE(WriteConfig("view.config_path=/tmp/nds.conf\nclient.workerThreadNum=2\n"));
+    ASSERT_TRUE(KvClientConfig::LoadFromFile(configPath_, config).ok());
+    EXPECT_EQ(config.attrs.at("worker_thread_num"), "2");
+}
+
 TEST_F(KvClientConfigTest, LoadFromFileReplacesPreviousContent)
 {
     ASSERT_TRUE(WriteConfig(kDraftConfigContent));

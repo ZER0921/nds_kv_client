@@ -330,6 +330,11 @@ Status KvClientConfig::LoadFromFile(const std::string& configPath, KvClientConfi
             config.clientId = value;
         } else if (key == "client.maxInflightTasks" || key == "client.max_inflight_tasks") {
             config.maxInflightTasks = static_cast<std::uint32_t>(ParseConfigUint64(value));
+        } else if (key == "client.worker_thread_num" || key == "client.workerThreadNum") {
+            // Local extension on top of the upstream parser: the number of worker threads
+            // NDSKvClient starts in Init (see README.md). Stored without the "client." prefix
+            // like the other attrs entries; NDSKvClient validates and clamps the value.
+            config.attrs["worker_thread_num"] = value;
         } else if (key == "viewServiceAddrs" || key == "view_service_addrs") {
             config.viewServiceAddrs = SplitConfigValue(value, ',');
         } else if (key == "view.config_path" || key == "viewConfigPath" ||

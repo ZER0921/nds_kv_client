@@ -14,13 +14,13 @@
 
 ## 待办
 
-- [ ] 分析：使用单 worker 线程提交异步任务，会不会存在性能瓶颈
-  - 关注点：串行化导致 IO 无并发（吞吐 ≈ 1 / 单次 libndskv 同步调用耗时）、
-    批量粒度是否足够大、worker 上的 `IoOptions::prerequisite` 与数据拷贝占比、
-    `tasks_` 表在多任务下的锁竞争
-  - 可能的改进方向（需先确认 libndskv 的并发安全性）：
-    按 nsid / key 分片的多 worker、提交线程直接执行（inline）策略、
-    任务队列限流（复用 `KvClientConfig::maxInflightTasks`）
+- [x] 分析：使用单 worker 线程提交异步任务，会不会存在性能瓶颈 → 已落地为多 worker
+  - 结论：客户端 CPU 开销微秒级可忽略，唯一串行点是"libndskv 只有阻塞式接口"，
+    单 worker 会让 IO 完全不重叠；批量化解决吞吐，多线程解决延迟/小批量
+  - 采用**方案 A**（共享队列 + N 消费者，不保序）：`worker_thread_num` 配置、默认 4、上限 16
+  - 未做：背压/限流（`maxInflightTasks` 仍不生效）、按 key 保序的依赖链（方案 E，已评估放弃）、
+    性能基准（`-DNDS_KV_BUILD_BENCH`）、真机并发验证（用户侧执行）
+  - 前提：厂商 SDK `nds_kv_*` 线程安全；真机 wrapper 数据路径无共享可写状态、`task_id` 原子
 
 - [ ] 输出一个测试用例列表，描述每个用例的测试场景
   - 范围：`tests/` 下 4 个测试文件共 74 个用例（client 48 + memory 18 + config 4 + hash 4）

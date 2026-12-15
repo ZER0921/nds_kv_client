@@ -23,6 +23,7 @@
  */
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -55,6 +56,9 @@ constexpr std::string_view kKvns = "test-ns";
 constexpr std::uint64_t kWaitTimeoutMs = 5000;
 constexpr std::string_view kConfigPathAttr = "view.config_path";
 constexpr std::string_view kBlockCountAttr = "contiguous_block_affinity.block_count";
+// Mirrors NDSKvClient's defaults (see src/nds_kv_client.cc).
+constexpr std::size_t kDefaultWorkerCount = 4;
+constexpr std::size_t kMaxWorkerCount = 16;
 
 // Little-endian BinaryKey, matching NDSKvClient's block id mapping.
 kv::BinaryKey MakeBinaryKey(std::uint64_t id)
@@ -117,21 +121,24 @@ protected:
         stream << content;
     }
 
-    std::string WriteClientConfig(std::size_t blockCount)
+    std::string WriteClientConfig(std::size_t blockCount, const std::string& extraLines = "")
     {
         const auto path = dir_ / "client.conf";
         WriteFile(path, std::string{kConfigPathAttr} + "=" + ndsConfigPath_ + "\n" +
                             "client." + std::string{kBlockCountAttr} + "=" +
-                            std::to_string(blockCount) + "\n");
+                            std::to_string(blockCount) + "\n" + extraLines);
         return path.string();
     }
 
-    kv::KvClientConfig MakeConfig(std::size_t blockCount, std::uint64_t defaultWaitMs = 100)
+    // `workerThreads` empty means "do not set worker_thread_num", i.e. use the client default.
+    kv::KvClientConfig MakeConfig(std::size_t blockCount, std::uint64_t defaultWaitMs = 100,
+                                 const std::string& workerThreads = "")
     {
         kv::KvClientConfig config;
         config.attrs[std::string{kConfigPathAttr}] = ndsConfigPath_;
         config.attrs[std::string{kBlockCountAttr}] = std::to_string(blockCount);
         config.defaultWaitTimeoutMs = defaultWaitMs;
+        if (!workerThreads.empty()) { config.attrs["worker_thread_num"] = workerThreads; }
         return config;
     }
 
@@ -141,10 +148,12 @@ protected:
         ASSERT_NE(client_, nullptr);
     }
 
-    void InitClient(std::size_t blockCount, std::uint64_t defaultWaitMs = 100)
+    void InitClient(std::size_t blockCount, std::uint64_t defaultWaitMs = 100,
+                     const std::string& workerThreads = "")
     {
         CreateClient();
-        const kv::Status status = client_->Init(MakeConfig(blockCount, defaultWaitMs));
+        const kv::Status status =
+            client_->Init(MakeConfig(blockCount, defaultWaitMs, workerThreads));
         ASSERT_EQ(status.code, kv::StatusCode::OK) << status.message;
     }
 
@@ -166,9 +175,9 @@ protected:
     }
 
     // Init + RegisterRegions for the whole pool split into `blockCount` regions.
-    void RegisterPool(std::size_t blockCount = 1)
+    void RegisterPool(std::size_t blockCount = 1, const std::string& workerThreads = "")
     {
-        InitClient(blockCount);
+        InitClient(blockCount, 100, workerThreads);
         const kv::Status status = client_->RegisterRegions(PoolRegions(blockCount), registered_);
         ASSERT_EQ(status.code, kv::StatusCode::OK) << status.message;
         ASSERT_EQ(registered_.size(), blockCount);
@@ -422,34 +431,115 @@ TEST_F(NdsKvClientTest, ShutdownWaitsForPendingTasks)
     EXPECT_EQ(WaitTask(taskId).status.code, kv::StatusCode::OK);
 }
 
-TEST_F(NdsKvClientTest, InitStartsWorkerAndShutdownStopsIt)
+TEST_F(NdsKvClientTest, InitStartsDefaultWorkerPoolAndShutdownStopsIt)
 {
     const std::size_t base = ThreadCount();
     if (base == 0) { GTEST_SKIP() << "/proc/self/task is not available"; }
 
     CreateClient();
-    EXPECT_EQ(ThreadCount(), base);  // the constructor does not start a worker
+    EXPECT_EQ(ThreadCount(), base);  // the constructor does not start workers
 
     InitClient(1);
-    EXPECT_EQ(ThreadCount(), base + 1);  // Init starts the single worker
+    EXPECT_EQ(ThreadCount(), base + kDefaultWorkerCount);  // Init starts the pool
 
     EXPECT_EQ(client_->Shutdown().code, kv::StatusCode::OK);
-    EXPECT_EQ(ThreadCount(), base);  // Shutdown joined the worker
+    EXPECT_EQ(ThreadCount(), base);  // Shutdown joined every worker
     // Shutdown is idempotent and the destructor then has nothing left to join.
     EXPECT_EQ(client_->Shutdown().code, kv::StatusCode::OK);
     client_.reset();
     EXPECT_EQ(ThreadCount(), base);
 }
 
-TEST_F(NdsKvClientTest, DestructorStopsWorkerWithoutShutdown)
+TEST_F(NdsKvClientTest, DestructorStopsWorkerPoolWithoutShutdown)
 {
     const std::size_t base = ThreadCount();
     if (base == 0) { GTEST_SKIP() << "/proc/self/task is not available"; }
 
     InitClient(1);
-    ASSERT_EQ(ThreadCount(), base + 1);
+    ASSERT_EQ(ThreadCount(), base + kDefaultWorkerCount);
     client_.reset();
     EXPECT_EQ(ThreadCount(), base);
+}
+
+TEST_F(NdsKvClientTest, WorkerPoolSizeComesFromConfigFile)
+{
+    const std::size_t base = ThreadCount();
+    if (base == 0) { GTEST_SKIP() << "/proc/self/task is not available"; }
+
+    // client.worker_thread_num=2 in the config file lands in attrs["worker_thread_num"].
+    const std::string configPath = WriteClientConfig(1, "client.worker_thread_num=2\n");
+    kv::KvClientConfig config;
+    ASSERT_EQ(kv::KvClientConfig::LoadFromFile(configPath, config).code, kv::StatusCode::OK);
+    ASSERT_EQ(config.attrs.at("worker_thread_num"), "2");
+
+    CreateClient();
+    ASSERT_EQ(client_->Init(config).code, kv::StatusCode::OK);
+    EXPECT_EQ(ThreadCount(), base + 2);
+    EXPECT_EQ(client_->Shutdown().code, kv::StatusCode::OK);
+    EXPECT_EQ(ThreadCount(), base);
+}
+
+TEST_F(NdsKvClientTest, WorkerPoolSizeIsClampedToMaximum)
+{
+    const std::size_t base = ThreadCount();
+    if (base == 0) { GTEST_SKIP() << "/proc/self/task is not available"; }
+
+    InitClient(1, 100, std::to_string(kMaxWorkerCount * 8));
+    EXPECT_EQ(ThreadCount(), base + kMaxWorkerCount);
+    EXPECT_EQ(client_->Shutdown().code, kv::StatusCode::OK);
+    EXPECT_EQ(ThreadCount(), base);
+}
+
+TEST_F(NdsKvClientTest, InvalidWorkerPoolSizeIsRejected)
+{
+    const std::size_t base = ThreadCount();
+    if (base == 0) { GTEST_SKIP() << "/proc/self/task is not available"; }
+
+    for (const std::string& value : {"0", "abc", "-2", "2x", ""}) {
+        CreateClient();
+        kv::KvClientConfig config = MakeConfig(1);
+        config.attrs["worker_thread_num"] = value;
+        EXPECT_EQ(client_->Init(config).code, kv::StatusCode::INVALID_ARGUMENT) << value;
+        // A rejected Init leaves the client without workers.
+        EXPECT_EQ(ThreadCount(), base) << value;
+        client_.reset();
+    }
+}
+
+TEST_F(NdsKvClientTest, WorkerPoolRunsTasksConcurrently)
+{
+    RegisterPool(1, "2");
+
+    std::atomic<int> entered{0};
+    std::promise<void> releaseGate;
+    auto release = releaseGate.get_future().share();
+    std::promise<void> bothEntered;
+    auto both = bothEntered.get_future();
+
+    kv::IoOptions options = Options();
+    options.prerequisite = [&entered, &bothEntered, release]() {
+        // Reach here while the other task is still blocked in its own prerequisite.
+        if (entered.fetch_add(1) + 1 == 2) { bothEntered.set_value(); }
+        release.wait();
+        return kv::Status::OK();
+    };
+
+    Stage(0, 32, 1);
+    Stage(1, 32, 2);
+    kv::TaskId first = kv::kInvalidTaskId;
+    kv::TaskId second = kv::kInvalidTaskId;
+    ASSERT_EQ(client_->StoreAsync({Buffer(1, Slot(0), 32)}, first, options).code,
+              kv::StatusCode::OK);
+    ASSERT_EQ(client_->StoreAsync({Buffer(2, Slot(1), 32)}, second, options).code,
+              kv::StatusCode::OK);
+
+    // With a single worker the second prerequisite could not start before the first returns.
+    EXPECT_EQ(both.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    releaseGate.set_value();
+    EXPECT_EQ(WaitTask(first).status.code, kv::StatusCode::OK);
+    EXPECT_EQ(WaitTask(second).status.code, kv::StatusCode::OK);
+    EXPECT_EQ(NDS::memory::BlockCount(), 2U);
 }
 
 TEST_F(NdsKvClientTest, IoAfterShutdownFails)
@@ -926,11 +1016,9 @@ TEST_F(NdsKvClientTest, WaitTimeoutConsumesTask)
     // Consumed on timeout: the result cannot be collected afterwards.
     EXPECT_EQ(client_->Wait(taskId, kWaitTimeoutMs, result).code, kv::StatusCode::TASK_NOT_FOUND);
 
-    // Release the worker and serialize behind it so teardown cannot race the IO.
+    // Release the prerequisite and drain the client so teardown cannot race the IO.
     gate.set_value();
-    kv::TaskId barrier = kv::kInvalidTaskId;
-    ASSERT_EQ(client_->QueryAsync({Key(1)}, barrier, Options()).code, kv::StatusCode::OK);
-    EXPECT_EQ(WaitTask(barrier).status.code, kv::StatusCode::OK);
+    EXPECT_EQ(client_->Shutdown().code, kv::StatusCode::OK);
 }
 
 TEST_F(NdsKvClientTest, WaitZeroTimeoutUsesConfiguredDefault)
@@ -954,9 +1042,7 @@ TEST_F(NdsKvClientTest, WaitZeroTimeoutUsesConfiguredDefault)
     EXPECT_EQ(client_->Wait(taskId, 0, result).code, kv::StatusCode::TIMEOUT);
 
     gate.set_value();
-    kv::TaskId barrier = kv::kInvalidTaskId;
-    ASSERT_EQ(client_->QueryAsync({Key(1)}, barrier, Options()).code, kv::StatusCode::OK);
-    EXPECT_EQ(WaitTask(barrier).status.code, kv::StatusCode::OK);
+    EXPECT_EQ(client_->Shutdown().code, kv::StatusCode::OK);
 }
 
 TEST_F(NdsKvClientTest, PrerequisiteRunsBeforeStore)
